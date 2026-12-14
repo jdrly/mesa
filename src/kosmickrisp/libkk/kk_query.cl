@@ -69,6 +69,14 @@ libkk_copy_u32(global uint32_t *dst, global uint32_t *src)
    *dst = *src;
 }
 
+/* Copies *src into consecutive 64-bit words from dst on, one per thread: the
+ * reports of timestamps that share one sample. */
+KERNEL(1)
+libkk_fill_u64(global uint64_t *dst, global uint64_t *src)
+{
+   dst[cl_global_id.x] = *src;
+}
+
 KERNEL(1)
 libkk_copy_queries(global uint32_t *availability, global uint64_t *results,
                    global uint16_t *oq_index, uint64_t dst_addr,
@@ -177,7 +185,8 @@ libkk_stats_restart_draws(constant uint32_t *draws, uint32_t stride_el,
    for (uint32_t i = tid; i < count; i += 1024) {
       constant uint32_t *d = draws + i * stride_el;
       uintptr_t in_ptr = (uintptr_t)poly_index_buffer(
-         index_buffer, index_buffer_size_el, d[2], index_size_B);
+         index_buffer, index_buffer_size_el, d[2], index_size_B,
+         nir_load_ro_sink_address_poly());
       uint in_range_el =
          poly_index_buffer_range_el(index_buffer_size_el, d[2]);
 

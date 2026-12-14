@@ -1138,11 +1138,15 @@ lower_depth_bias_read(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * gl_FragCoord.z reads see the biased depth, as they would with the
  * hardware bias. On a multisampled framebuffer the shader runs per sample
  * (depth_bias_persample), where z is the sample's, so each sample gets its
- * own biased depth.
+ * own biased depth. The depth is declared with layout, greater or less when the
+ * bias has one sign for every fragment (zink_depth_bias_layout), so the device
+ * can still reject fragments by their interpolated depth before the shader.
  */
 static bool
-lower_depth_bias_fs(nir_shader *shader)
+lower_depth_bias_fs(nir_shader *shader, enum gl_frag_depth_layout layout)
 {
+   assert(layout == FRAG_DEPTH_LAYOUT_ANY || layout == FRAG_DEPTH_LAYOUT_GREATER ||
+          layout == FRAG_DEPTH_LAYOUT_LESS);
    assert(!shader->info.fs.early_fragment_tests);
    assert(!(shader->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)));
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
@@ -1185,7 +1189,7 @@ lower_depth_bias_fs(nir_shader *shader)
    /* the cursor is still after the bias */
    nir_store_var(&b, out, biased_z, 1);
    shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
-   shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+   shader->info.fs.depth_layout = layout;
    return nir_progress(true, impl, nir_metadata_none);
 }
 
@@ -4468,7 +4472,7 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
          if (zink_fs_key_base(key)->color_mode == ZINK_FS_COLOR_DUAL && nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA1)) {
             NIR_PASS(_, nir, lower_dual_blend);
          }
-         if (zink_fs_key_base(key)->coord_replace_bits)
+         if (!zink_fs_key_base(key)->lower_depth_bias && zink_fs_key_base(key)->coord_replace_bits)
             NIR_PASS(_, nir, nir_lower_texcoord_replace, zink_fs_key_base(key)->coord_replace_bits, true, false);
          if (zink_fs_key_base(key)->point_coord_yinvert)
             NIR_PASS(_, nir, invert_point_coord);
@@ -4480,7 +4484,7 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
             need_optimize = true;
          }
          if (zink_fs_key_base(key)->lower_depth_bias) {
-            NIR_PASS(_, nir, lower_depth_bias_fs);
+            NIR_PASS(_, nir, lower_depth_bias_fs, zink_fs_key_base(key)->depth_bias_layout);
             need_optimize = true;
          }
          nir_foreach_shader_in_variable_safe(var, nir) {

@@ -38,7 +38,8 @@ static void si_dump_debug_log(struct si_context *sctx, bool sync)
       return;
 
    struct pipe_transfer *transfer = NULL;
-   unsigned size = sctx->descriptors[SI_DESCS_INTERNAL].list[SI_RING_SHADER_LOG * 4 + 2];
+   const uint32_t *desc = sctx->descriptors[SI_DESCS_INTERNAL].list + SI_RING_SHADER_LOG * 4;
+   unsigned size = (unsigned)ac_get_buffer_num_records(sctx->gfx_level, desc);
    unsigned max_entries = (size - 4) / 16;
 
    /* If not syncing (e.g. expecting a GPU hang), wait some time and then just print
@@ -183,7 +184,7 @@ void si_flush_gfx_cs(struct si_context *ctx, unsigned flags, struct pipe_fence_h
    }
 
    if (sscreen->debug_flags & DBG(IB))
-      si_print_current_ib(ctx, stderr);
+      si_print_current_ib(ctx, cs, ctx->is_gfx_queue ? AMD_IP_GFX : AMD_IP_COMPUTE, stderr);
 
    if (sscreen->context_roll_log_filename)
       si_gather_context_rolls(ctx);

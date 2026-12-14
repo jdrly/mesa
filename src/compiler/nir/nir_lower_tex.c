@@ -424,14 +424,25 @@ convert_yuv_to_rgb(nir_builder *b, nir_tex_instr *tex,
    nir_def *m1 = nir_f2fN(b, nir_build_imm(b, 4, 32, m.v[1]), bit_size);
    nir_def *m2 = nir_f2fN(b, nir_build_imm(b, 4, 32, m.v[2]), bit_size);
 
-   if (options->lower_sx10_external & (1u << texture_index)) {
-      m0 = nir_fmul_imm(b, m0, 65535.0f / 1023.0f);
-      m1 = nir_fmul_imm(b, m1, 65535.0f / 1023.0f);
-      m2 = nir_fmul_imm(b, m2, 65535.0f / 1023.0f);
-   } else if (options->lower_sx12_external & (1u << texture_index)) {
-      m0 = nir_fmul_imm(b, m0, 65535.0f / 4095.0f);
-      m1 = nir_fmul_imm(b, m1, 65535.0f / 4095.0f);
-      m2 = nir_fmul_imm(b, m2, 65535.0f / 4095.0f);
+   float scale = 1.0f;
+   if (options->lower_sx10_external & (1u << texture_index))
+      scale = 65535.0f / 1023.0f;
+   else if (options->lower_sx12_external & (1u << texture_index))
+      scale = 65535.0f / 4095.0f;
+
+   if (bpc != 8 && (options->yuv_msb_aligned_external & (1u << texture_index)))
+      scale /= (float)(1u << (16 - bpc));
+
+   /* Native 10/12-bit YUV formats already return code / (2^bpc - 1), so only
+    * the bpc-aware range coefficients are needed.
+    */
+   if (options->yuv_native_unorm_external & (1u << texture_index))
+      scale = 1.0f;
+
+   if (scale != 1.0f) {
+      m0 = nir_fmul_imm(b, m0, scale);
+      m1 = nir_fmul_imm(b, m1, scale);
+      m2 = nir_fmul_imm(b, m2, scale);
    }
 
    nir_def *result =

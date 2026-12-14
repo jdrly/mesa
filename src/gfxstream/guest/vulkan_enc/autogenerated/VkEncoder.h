@@ -951,6 +951,11 @@ class VkEncoder {
                                          const VkImageSubresource2* pSubresource,
                                          VkSubresourceLayout2* pLayout, uint32_t doLock);
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    VkResult vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+        VkCooperativeMatrixPropertiesKHR* pProperties, uint32_t doLock);
+#endif
 #ifdef VK_KHR_line_rasterization
     void vkCmdSetLineStippleKHR(VkCommandBuffer commandBuffer, uint32_t lineStippleFactor,
                                 uint16_t lineStipplePattern, uint32_t doLock);
@@ -1062,6 +1067,23 @@ class VkEncoder {
                               VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp,
                               VkCompareOp compareOp, uint32_t doLock);
 #endif
+#ifdef VK_EXT_host_image_copy
+    VkResult vkCopyMemoryToImageEXT(VkDevice device,
+                                    const VkCopyMemoryToImageInfo* pCopyMemoryToImageInfo,
+                                    uint32_t doLock);
+    VkResult vkCopyImageToMemoryEXT(VkDevice device,
+                                    const VkCopyImageToMemoryInfo* pCopyImageToMemoryInfo,
+                                    uint32_t doLock);
+    VkResult vkCopyImageToImageEXT(VkDevice device,
+                                   const VkCopyImageToImageInfo* pCopyImageToImageInfo,
+                                   uint32_t doLock);
+    VkResult vkTransitionImageLayoutEXT(VkDevice device, uint32_t transitionCount,
+                                        const VkHostImageLayoutTransitionInfo* pTransitions,
+                                        uint32_t doLock);
+    void vkGetImageSubresourceLayout2EXT(VkDevice device, VkImage image,
+                                         const VkImageSubresource2* pSubresource,
+                                         VkSubresourceLayout2* pLayout, uint32_t doLock);
+#endif
 #ifdef VK_EXT_private_data
     VkResult vkCreatePrivateDataSlotEXT(VkDevice device,
                                         const VkPrivateDataSlotCreateInfo* pCreateInfo,
@@ -1073,11 +1095,6 @@ class VkEncoder {
                                  VkPrivateDataSlot privateDataSlot, uint64_t data, uint32_t doLock);
     void vkGetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle,
                              VkPrivateDataSlot privateDataSlot, uint64_t* pData, uint32_t doLock);
-#endif
-#ifdef VK_EXT_image_compression_control
-    void vkGetImageSubresourceLayout2EXT(VkDevice device, VkImage image,
-                                         const VkImageSubresource2* pSubresource,
-                                         VkSubresourceLayout2* pLayout, uint32_t doLock);
 #endif
 #ifdef VK_EXT_extended_dynamic_state2
     void vkCmdSetPatchControlPointsEXT(VkCommandBuffer commandBuffer, uint32_t patchControlPoints,
@@ -1177,6 +1194,13 @@ class VkEncoder {
     void vkTraceAsyncGOOGLE(uint64_t id, uint32_t doLock);
     void vkSetDebugMetadataAsyncGOOGLE(const VkDebugMetadataGOOGLE* pDebugMetadata,
                                        uint32_t doLock);
+    void vkResetFencesAsyncGOOGLE(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
+                                  uint32_t doLock);
+    void vkResetCommandPoolAsyncGOOGLE(VkDevice device, VkCommandPool commandPool,
+                                       VkCommandPoolResetFlags flags, uint32_t doLock);
+    void vkResetDescriptorPoolAsyncGOOGLE(VkDevice device, VkDescriptorPool descriptorPool,
+                                          VkDescriptorPoolResetFlags flags, uint32_t doLock);
+    void vkResetEventAsyncGOOGLE(VkDevice device, VkEvent event, uint32_t doLock);
 #endif
    private:
     class Impl;

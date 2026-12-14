@@ -19,6 +19,10 @@ struct target {
    nir_def *addr;
    unsigned base;
    nir_intrinsic_instr *image;
+   /* The base array layer of the image's view. */
+   nir_def *base_layer;
+   /* Whether the shader may take one lock per subgroup (locked_group). */
+   bool group;
 };
 
 static nir_def *
@@ -49,13 +53,29 @@ lock_key(nir_builder *b, const struct target *t)
    case TARGET_SHARED:
       return nir_iadd_imm(b, nir_ushr_imm(b, t->addr, 3), t->base);
    case TARGET_IMAGE: {
-      static const uint32_t mul[] = {0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du};
+      /* The texel's x, y and layer in the image, not in the view: a view
+       * starts at its base array layer, and every view of a texel has to
+       * take the same lock. A 3D view has base layer 0, and a 2D view of a
+       * 3D image has its slice as base layer.
+       */
+      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(t->image);
+      const bool layered = nir_intrinsic_image_array(t->image) ||
+                           dim == GLSL_SAMPLER_DIM_CUBE ||
+                           dim == GLSL_SAMPLER_DIM_3D;
       nir_def *coord = nir_u2u32(b, t->image->src[1].ssa);
-      unsigned comps = MIN2(nir_image_intrinsic_coord_components(t->image),
-                            ARRAY_SIZE(mul));
-      nir_def *key = nir_imm_int(b, 0);
-      for (unsigned i = 0; i < comps; i++)
-         key = nir_iadd(b, key, nir_imul_imm(b, nir_channel(b, coord, i), mul[i]));
+      nir_def *x = nir_channel(b, coord, 0);
+      nir_def *y = dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_BUF
+                      ? nir_imm_int(b, 0)
+                      : nir_channel(b, coord, 1);
+      nir_def *layer = t->base_layer;
+      if (layered) {
+         layer = nir_iadd(b, layer,
+                          nir_channel(b, coord,
+                                      dim == GLSL_SAMPLER_DIM_1D ? 1 : 2));
+      }
+      nir_def *key = nir_imul_imm(b, x, 0x9e3779b1u);
+      key = nir_iadd(b, key, nir_imul_imm(b, y, 0x85ebca77u));
+      key = nir_iadd(b, key, nir_imul_imm(b, layer, 0xc2b2ae3du));
       return nir_ixor(b, key, nir_ushr_imm(b, key, 15));
    }
    }
@@ -184,6 +204,33 @@ unlock(nir_builder *b, nir_def *lock)
                             .atomic_op = nir_atomic_op_xchg);
 }
 
+/* Waits after the <spun>th failed attempt on <lock>: KK_ATOMIC64_PARK_OPS
+ * exchanges, each on a park word the one before it picks, which stay 0. A
+ * subgroup waiting for an atomic's result is not ready to issue, so the
+ * other subgroups on its core run, the lock's holder among them. Returns
+ * <lock> plus the last exchange's 0, so that the next attempt waits for it.
+ */
+static nir_def *
+park(nir_builder *b, nir_def *lock, nir_def *spun)
+{
+   nir_def *arena = load_arena(b);
+   nir_def *seed = nir_iadd(b, nir_u2u32(b, nir_ushr_imm(b, lock, 2)),
+                            nir_imul_imm(b, spun, 0x9e3779b1u));
+   nir_def *r = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < KK_ATOMIC64_PARK_OPS; i++) {
+      seed = nir_iadd(b, nir_imul_imm(b, seed, 0x85ebca77u), r);
+      nir_def *slot = nir_iand_imm(b, nir_ushr_imm(b, seed, 12),
+                                   KK_ATOMIC64_PARK_COUNT - 1u);
+      nir_def *word = nir_iadd(
+         b, arena,
+         nir_u2u64(b, nir_iadd_imm(b, nir_ishl_imm(b, slot, 2),
+                                   KK_ATOMIC64_PARK_OFFSET)));
+      r = nir_global_atomic(b, 32, word, nir_imm_int(b, 0),
+                            .atomic_op = nir_atomic_op_xchg);
+   }
+   return nir_iadd(b, lock, nir_u2u64(b, r));
+}
+
 static void
 report_timeout(nir_builder *b)
 {
@@ -193,8 +240,8 @@ report_timeout(nir_builder *b)
 }
 
 static nir_def *
-locked(nir_builder *b, const struct target *t, nir_atomic_op op, nir_def *data,
-       nir_def *swap)
+locked_lanes(nir_builder *b, const struct target *t, nir_atomic_op op,
+             nir_def *data, nir_def *swap)
 {
    nir_function_impl *impl = b->impl;
    nir_variable *result =
@@ -243,6 +290,313 @@ locked(nir_builder *b, const struct target *t, nir_atomic_op op, nir_def *data,
    return nir_load_var(b, result);
 }
 
+static nir_def *
+read_first64(nir_builder *b, nir_def *v)
+{
+   return nir_pack_64_2x32_split(
+      b, nir_read_first_invocation(b, nir_unpack_64_2x32_split_x(b, v)),
+      nir_read_first_invocation(b, nir_unpack_64_2x32_split_y(b, v)));
+}
+
+static nir_def *
+read_lane64(nir_builder *b, nir_def *v, nir_def *lane)
+{
+   return nir_pack_64_2x32_split(
+      b, nir_read_invocation(b, nir_unpack_64_2x32_split_x(b, v), lane),
+      nir_read_invocation(b, nir_unpack_64_2x32_split_y(b, v), lane));
+}
+
+/* 1 when every active lane has the first active lane's <v>, else 0. Built
+ * from a reduction, which KK_WORKAROUND_3 also lowers votes to.
+ */
+static nir_def *
+same32(nir_builder *b, nir_def *v)
+{
+   nir_def *eq = nir_b2i32(b, nir_ieq(b, v, nir_read_first_invocation(b, v)));
+   return nir_reduce(b, eq, .reduction_op = nir_op_iand);
+}
+
+static nir_def *
+same64(nir_builder *b, nir_def *v)
+{
+   return nir_iand(b, same32(b, nir_unpack_64_2x32_split_x(b, v)),
+                   same32(b, nir_unpack_64_2x32_split_y(b, v)));
+}
+
+/* The address of the descriptor an image atomic's handle was loaded from, or
+ * NULL. MSL holds the handle as a texture, which cannot be compared between
+ * lanes; the descriptor's address names the view as well.
+ */
+static nir_def *
+image_descriptor(const struct target *t)
+{
+   nir_intrinsic_instr *handle =
+      nir_def_as_intrinsic_or_null(t->image->src[0].ssa);
+   if (!handle || handle->intrinsic != nir_intrinsic_load_texture_handle_kk)
+      return NULL;
+   return handle->src[0].ssa;
+}
+
+/* Whether locked_group can run here: in an application's compute or
+ * fragment shader only (the group argument of kk_nir_lower_atomic64), and
+ * for an image only when its lanes can be compared through its descriptor.
+ */
+static bool
+can_lock_group(const struct target *t)
+{
+   if (!t->group)
+      return false;
+   return t->kind != TARGET_IMAGE || image_descriptor(t);
+}
+
+/* Whether every active lane targets the first active lane's address: the
+ * same buffer address, shared offset, or view and texel.
+ */
+static nir_def *
+same_target(nir_builder *b, const struct target *t)
+{
+   nir_def *all;
+
+   if (t->kind == TARGET_IMAGE) {
+      all = same64(b, image_descriptor(t));
+      nir_def *coord = nir_u2u32(b, t->image->src[1].ssa);
+      for (unsigned i = 0; i < nir_image_intrinsic_coord_components(t->image);
+           i++)
+         all = nir_iand(b, all, same32(b, nir_channel(b, coord, i)));
+   } else if (t->addr->bit_size == 64) {
+      all = same64(b, t->addr);
+   } else {
+      all = same32(b, t->addr);
+   }
+   return nir_ine_imm(b, all, 0);
+}
+
+/* The operands of the lanes in <mask> folded in lane order into one operand
+ * with the same effect: apply(op, old, fold) is the value the lanes leave
+ * when they apply their operations one after another. Holds for every
+ * operation but compare-and-swap, whose lanes depend on the value before
+ * them.
+ */
+static nir_def *
+fold_lanes(nir_builder *b, nir_atomic_op op, nir_def *data, nir_def *mask)
+{
+   nir_function_impl *impl = b->impl;
+   nir_variable *fold =
+      nir_local_variable_create(impl, glsl_uint64_t_type(), "atomic64_fold");
+   nir_variable *rest =
+      nir_local_variable_create(impl, glsl_uint_type(), "atomic64_rest");
+
+   nir_store_var(b, fold, read_first64(b, data), 1);
+   nir_store_var(b, rest, nir_iand(b, mask, nir_iadd_imm(b, mask, -1)), 1);
+   nir_push_loop(b);
+   {
+      nir_def *m = nir_load_var(b, rest);
+      nir_break_if(b, nir_ieq_imm(b, m, 0));
+      nir_def *k = nir_find_lsb(b, m);
+      nir_store_var(b, rest, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 1);
+      nir_store_var(b, fold,
+                    apply(b, op, nir_load_var(b, fold), read_lane64(b, data, k),
+                          NULL),
+                    1);
+   }
+   nir_pop_loop(b, NULL);
+   return nir_load_var(b, fold);
+}
+
+/* Every active lane on one address. The first lane takes the lock alone, so
+ * the subgroup waits for the word once instead of once per lane: with a lock
+ * per lane, the time of many invocations on one word grows with the square
+ * of their number. Each lane gets the value the lanes before it left, and
+ * the value is stored once: the same as the lanes taking the lock one after
+ * another. For every operation but compare-and-swap, the lanes' operands are
+ * folded into one before the lock is taken, the first lane applies the fold
+ * alone under the lock, and the lanes' results are computed after the
+ * unlock. Compare-and-swap applies the lanes' operations to the loaded value
+ * in lane order under the lock.
+ */
+static nir_def *
+locked_group(nir_builder *b, const struct target *t, nir_atomic_op op,
+             nir_def *data, nir_def *swap)
+{
+   nir_function_impl *impl = b->impl;
+   nir_variable *old = nir_local_variable_create(impl, glsl_uint64_t_type(),
+                                                 "atomic64_group_old");
+   nir_variable *state = nir_local_variable_create(impl, glsl_uint_type(),
+                                                   "atomic64_group_state");
+   nir_variable *spins = nir_local_variable_create(impl, glsl_uint_type(),
+                                                   "atomic64_group_spins");
+   nir_variable *value =
+      nir_local_variable_create(impl, glsl_uint64_t_type(), "atomic64_value");
+   nir_variable *result =
+      nir_local_variable_create(impl, glsl_uint64_t_type(), "atomic64_result");
+   nir_variable *lanes =
+      nir_local_variable_create(impl, glsl_uint_type(), "atomic64_lanes");
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *first = nir_ieq(b, lane, nir_read_first_invocation(b, lane));
+   nir_def *lock = lock_address(b, t);
+   nir_def *mask = nir_reduce(b, nir_ishl(b, nir_imm_int(b, 1), lane),
+                              .reduction_op = nir_op_ior);
+   nir_def *folded =
+      op == nir_atomic_op_cmpxchg ? NULL : fold_lanes(b, op, data, mask);
+
+   /* state: 0 waiting, 1 holding the lock, 2 timed out. Every lane runs the
+    * loop and leaves it with the first lane's result, so the subgroup
+    * operations after it do not depend on how Metal brings lanes together
+    * after a loop that only some of them ran (KK_WORKAROUND_9).
+    */
+   nir_variable *attempt = nir_local_variable_create(
+      impl, glsl_uint64_t_type(), "atomic64_group_attempt");
+   nir_store_var(b, state, nir_imm_int(b, 0), 1);
+   nir_store_var(b, spins, nir_imm_int(b, 0), 1);
+   nir_store_var(b, attempt, lock, 1);
+   nir_push_loop(b);
+   {
+      nir_def *spun = nir_load_var(b, spins);
+      nir_def *none = nir_imm_int(b, 0);
+      nir_push_if(b, first);
+      nir_def *taken = nir_b2i32(b, try_lock(b, nir_load_var(b, attempt)));
+      nir_pop_if(b, NULL);
+      nir_def *got = nir_if_phi(b, taken, none);
+      nir_def *enter = nir_ine_imm(b, nir_read_first_invocation(b, got), 0);
+      nir_def *timeout = nir_iand(b, nir_inot(b, enter),
+                                  nir_uge_imm(b, spun, KK_ATOMIC64_SPIN_LIMIT));
+      nir_store_var(b, spins, nir_iadd_imm(b, spun, 1), 1);
+      nir_push_if(b, nir_iand(b, timeout, first));
+      report_timeout(b);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, state,
+                    nir_bcsel(b, enter, nir_imm_int(b, 1),
+                              nir_bcsel(b, timeout, nir_imm_int(b, 2),
+                                        nir_imm_int(b, 0))),
+                    1);
+      nir_break_if(b, nir_ior(b, enter, timeout));
+      nir_push_if(b, first);
+      nir_store_var(b, attempt, park(b, lock, spun), 1);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_def *held = nir_ieq_imm(b, nir_load_var(b, state), 1);
+
+   if (op != nir_atomic_op_cmpxchg) {
+      /* The first lane does the whole section alone: no SIMD-group
+       * operation runs while the lock is held.
+       */
+      nir_store_var(b, old, nir_imm_int64(b, 0), 1);
+      nir_push_if(b, nir_iand(b, first, held));
+      {
+         fence(b, t);
+         nir_def *loaded = load_value(b, t);
+         nir_store_var(b, old, loaded, 1);
+         fence(b, t);
+         store_value(b, t, apply(b, op, loaded, folded, NULL));
+         fence(b, t);
+         unlock(b, lock);
+      }
+      nir_pop_if(b, NULL);
+
+      /* Each lane's result: the value the lanes before it left. */
+      nir_store_var(b, value, read_first64(b, nir_load_var(b, old)), 1);
+      nir_store_var(b, result, nir_imm_int64(b, 0), 1);
+      nir_store_var(b, lanes, mask, 1);
+      nir_push_loop(b);
+      {
+         nir_def *m = nir_load_var(b, lanes);
+         nir_break_if(b, nir_ieq_imm(b, m, 0));
+         nir_def *k = nir_find_lsb(b, m);
+         nir_store_var(b, lanes, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 1);
+         nir_def *v = nir_load_var(b, value);
+         nir_store_var(b, result,
+                       nir_bcsel(b, nir_ieq(b, lane, k), v,
+                                 nir_load_var(b, result)),
+                       1);
+         nir_store_var(b, value, apply(b, op, v, read_lane64(b, data, k), NULL),
+                       1);
+      }
+      nir_pop_loop(b, NULL);
+      return nir_load_var(b, result);
+   }
+
+   nir_store_var(b, old, nir_imm_int64(b, 0), 1);
+   nir_push_if(b, nir_iand(b, first, held));
+   {
+      fence(b, t);
+      nir_store_var(b, old, load_value(b, t), 1);
+      fence(b, t);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_store_var(b, value, read_first64(b, nir_load_var(b, old)), 1);
+   nir_store_var(b, result, nir_imm_int64(b, 0), 1);
+   nir_store_var(b, lanes, mask, 1);
+   nir_push_loop(b);
+   {
+      nir_def *m = nir_load_var(b, lanes);
+      nir_break_if(b, nir_ieq_imm(b, m, 0));
+      nir_def *k = nir_find_lsb(b, m);
+      nir_store_var(b, lanes, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 1);
+      nir_def *v = nir_load_var(b, value);
+      nir_def *mine = nir_ieq(b, lane, k);
+      nir_store_var(b, result, nir_bcsel(b, mine, v, nir_load_var(b, result)),
+                    1);
+      nir_store_var(b, value,
+                    apply(b, op, v, read_lane64(b, data, k),
+                          swap ? read_lane64(b, swap, k) : NULL),
+                    1);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_push_if(b, nir_iand(b, first, held));
+   {
+      store_value(b, t, nir_load_var(b, value));
+      fence(b, t);
+      unlock(b, lock);
+   }
+   nir_pop_if(b, NULL);
+
+   return nir_load_var(b, result);
+}
+
+static nir_def *
+locked_any(nir_builder *b, const struct target *t, nir_atomic_op op,
+           nir_def *data, nir_def *swap)
+{
+   if (!can_lock_group(t))
+      return locked_lanes(b, t, op, data, swap);
+
+   nir_push_if(b, same_target(b, t));
+   nir_def *group = locked_group(b, t, op, data, swap);
+   nir_push_else(b, NULL);
+   nir_def *lanes = locked_lanes(b, t, op, data, swap);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, group, lanes);
+}
+
+/* In a fragment shader only lanes that are not helpers take part. Metal
+ * drops the memory writes and atomics of a helper lane, so a helper that
+ * runs the lock would enter without holding it and lose its store, and
+ * locked_group would count it as a lane to add for. KK_WORKAROUND_4 guards
+ * the atomic the same way before macOS 27; on macOS 27 the workaround is off
+ * and nothing else keeps helpers out. is_helper_invocation, as in
+ * nir_lower_helper_writes, also keeps out lanes demoted before the atomic.
+ * The value a helper gets is undefined.
+ */
+static nir_def *
+locked(nir_builder *b, const struct target *t, nir_atomic_op op, nir_def *data,
+       nir_def *swap)
+{
+   if (b->shader->info.stage != MESA_SHADER_FRAGMENT)
+      return locked_any(b, t, op, data, swap);
+
+   nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+   nir_def *value = locked_any(b, t, op, data, swap);
+   nir_push_else(b, NULL);
+   nir_def *undef = nir_undef(b, 1, 64);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, value, undef);
+}
+
 static bool
 is_atomic64(const nir_intrinsic_instr *intrin)
 {
@@ -275,8 +629,18 @@ is_atomic64(const nir_intrinsic_instr *intrin)
    }
 }
 
+/* kk_nir_lower_descriptors puts the view's base array layer into the bits
+ * above bit 0 of a 64-bit image atomic's sample source.
+ */
+static nir_def *
+view_base_layer(nir_builder *b, const nir_intrinsic_instr *intrin)
+{
+   return nir_ushr_imm(b, intrin->src[2].ssa, 1);
+}
+
 static void
-lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out)
+lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out,
+             bool group)
 {
    b->cursor = nir_before_instr(&intrin->instr);
 
@@ -297,7 +661,8 @@ lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out)
    }
 
    if (intrin->intrinsic == nir_intrinsic_store_global) {
-      struct target t = {.kind = TARGET_GLOBAL, .addr = intrin->src[1].ssa};
+      struct target t = {
+         .kind = TARGET_GLOBAL, .addr = intrin->src[1].ssa, .group = group};
       locked(b, &t, nir_atomic_op_xchg, intrin->src[0].ssa, NULL);
       *locked_out |= BITFIELD_BIT(KK_ATOMIC64_BUFFER);
       nir_instr_remove(&intrin->instr);
@@ -307,14 +672,18 @@ lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out)
    if (intrin->intrinsic == nir_intrinsic_store_shared) {
       struct target t = {.kind = TARGET_SHARED,
                          .addr = intrin->src[1].ssa,
-                         .base = nir_intrinsic_base(intrin)};
+                         .base = nir_intrinsic_base(intrin),
+                         .group = group};
       locked(b, &t, nir_atomic_op_xchg, intrin->src[0].ssa, NULL);
       nir_instr_remove(&intrin->instr);
       return;
    }
 
    if (intrin->intrinsic == nir_intrinsic_bindless_image_store) {
-      struct target t = {.kind = TARGET_IMAGE, .image = intrin};
+      struct target t = {.kind = TARGET_IMAGE,
+                         .image = intrin,
+                         .base_layer = view_base_layer(b, intrin),
+                         .group = group};
       locked(b, &t, nir_atomic_op_xchg, nir_channel(b, intrin->src[3].ssa, 0),
              NULL);
       *locked_out |= BITFIELD_BIT(KK_ATOMIC64_IMAGE);
@@ -328,10 +697,14 @@ lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out)
        intrin->intrinsic == nir_intrinsic_bindless_image_atomic_swap) {
       const bool is_swap =
          intrin->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
-      struct target t = {.kind = TARGET_IMAGE, .image = intrin};
+      struct target t = {.kind = TARGET_IMAGE,
+                         .image = intrin,
+                         .base_layer = view_base_layer(b, intrin),
+                         .group = group};
       nir_def *data = intrin->src[3].ssa;
       nir_def *swap = is_swap ? intrin->src[4].ssa : NULL;
-      nir_def *atomic_texture = nir_ine_imm(b, intrin->src[2].ssa, 0);
+      nir_def *atomic_texture =
+         nir_i2b(b, nir_iand_imm(b, intrin->src[2].ssa, 1));
       nir_src_rewrite(&intrin->src[2], nir_imm_int(b, 0));
 
       nir_instr *next = nir_instr_next(&intrin->instr);
@@ -368,6 +741,7 @@ lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out)
       .kind = is_global ? TARGET_GLOBAL : TARGET_SHARED,
       .addr = intrin->src[0].ssa,
       .base = is_global ? 0 : nir_intrinsic_base(intrin),
+      .group = group,
    };
    nir_def *data = intrin->src[1].ssa;
    nir_def *swap = is_swap ? intrin->src[2].ssa : NULL;
@@ -405,8 +779,14 @@ has_atomic64(nir_shader *nir)
    return false;
 }
 
+/* <group>: the shader may take one lock per subgroup where its lanes allow,
+ * which the caller sets for the application's compute and fragment shaders
+ * only. The stages KosmicKrisp runs as kernels besides them (vertex and
+ * tessellation shaders before a later stage, geometry shaders) keep a lock
+ * per lane, as do vertex functions, which have no SIMD-group functions.
+ */
 bool
-kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked_out)
+kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked_out, bool group)
 {
    if (!has_atomic64(nir))
       return false;
@@ -439,7 +819,7 @@ kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked_out)
 
       nir_builder b = nir_builder_create(impl);
       util_dynarray_foreach(&atomics, nir_intrinsic_instr *, intrin)
-         lower_atomic(&b, *intrin, locked_out);
+         lower_atomic(&b, *intrin, locked_out, group);
 
       if (util_dynarray_num_elements(&atomics, nir_intrinsic_instr *)) {
          progress = true;

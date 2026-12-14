@@ -275,6 +275,16 @@ is_fmt_as_r10_g10b10_supported(struct pipe_screen *screen, struct st_egl_image *
       *native_supported = false;
       return true;
    }
+   if (out->format == PIPE_FORMAT_P010 &&
+       out->texture->format == PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM &&
+       screen->is_format_supported(screen, PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM,
+                                   PIPE_TEXTURE_2D,
+                                   out->texture->nr_samples,
+                                   out->texture->nr_storage_samples,
+                                   usage)) {
+      *native_supported = false;
+      return true;
+   }
    return false;
 }
 
@@ -555,6 +565,12 @@ st_bind_egl_image(struct gl_context *ctx,
          }
          break;
       case PIPE_FORMAT_P010:
+         if (stimg->texture->format == PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM) {
+            texFormat = MESA_FORMAT_R10G10B10X2_UNORM;
+            texObj->RequiredTextureImageUnits = 1;
+            break;
+         }
+         FALLTHROUGH;
       case PIPE_FORMAT_P012:
       case PIPE_FORMAT_P016:
       case PIPE_FORMAT_P030:
@@ -648,6 +664,10 @@ st_bind_egl_image(struct gl_context *ctx,
          break;
       }
       assert(texFormat != MESA_FORMAT_NONE);
+
+      /* Stored as the YUV format itself, GL_EXT_YUV_target renders to it. */
+      if (stimg->texture->format == stimg->format)
+         texFormat = st_pipe_format_to_mesa_format(stimg->format);
    } else {
       texFormat = st_pipe_format_to_mesa_format(stimg->format);
 
@@ -687,8 +707,8 @@ st_bind_egl_image(struct gl_context *ctx,
     * this texture. st_finalize_texture() returns early for surface_based
     * textures without computing this.
     */
-   texObj->needs_yuv_plane_views = (stimg->format != texObj->pt->format ||
-                                    util_format_is_yuv(stimg->format));
+   texObj->needs_yuv_plane_views =
+      st_needs_yuv_plane_views(st->screen, stimg->format, texObj->pt);
 
    switch (stimg->yuv_color_space) {
    case __DRI_YUV_COLOR_SPACE_ITU_REC709:

@@ -1774,26 +1774,42 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
       } else if (dst.regClass() == v1 && instr->def.bit_size == 16) {
          emit_vop3p_instruction(ctx, instr, aco_opcode::v_pk_mul_lo_u16, dst);
       } else if (dst.type() == RegType::vgpr) {
-         uint32_t src0_ub = get_alu_src_ub(ctx, instr, 0);
-         uint32_t src1_ub = get_alu_src_ub(ctx, instr, 1);
+         nir_signed_range src0_range = nir_analyze_signed_range(
+            ctx->signed_ht, nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
+         nir_signed_range src1_range = nir_analyze_signed_range(
+            ctx->signed_ht, nir_get_scalar(instr->src[1].src.ssa, instr->src[1].swizzle[0]));
+         uint32_t src0_ub =
+            src0_range.lower_bound >= 0 ? src0_range.upper_bound : u_uintN_max(instr->def.bit_size);
+         uint32_t src1_ub =
+            src1_range.lower_bound >= 0 ? src1_range.upper_bound : u_uintN_max(instr->def.bit_size);
+
+         const int32_t int24_min = 0xff80'0000;
 
          if (src0_ub <= 0xffffff && src1_ub <= 0xffffff) {
             emit_vop2_instruction(ctx, instr, aco_opcode::v_mul_u32_u24, dst,
                                   true /* commutative */, false, false, 0x3);
+         } else if (src0_range.lower_bound >= int24_min && src1_range.lower_bound >= int24_min &&
+                    src0_range.upper_bound <= 0x7f'ffff && src1_range.upper_bound <= 0x7f'ffff) {
+            emit_vop2_instruction(ctx, instr, aco_opcode::v_mul_i32_i24, dst,
+                                  true /* commutative */, false, false, 0x3);
          } else if (nir_src_is_const(instr->src[0].src)) {
             bld.v_mul_imm(Definition(dst), get_alu_src(ctx, instr->src[1]),
-                          nir_src_as_uint(instr->src[0].src), src1_ub <= 0xffffff,
-                          src1_ub <= 0x7fffff);
+                          nir_src_as_uint(instr->src[0].src), src1_ub);
          } else if (nir_src_is_const(instr->src[1].src)) {
             bld.v_mul_imm(Definition(dst), get_alu_src(ctx, instr->src[0]),
-                          nir_src_as_uint(instr->src[1].src), src0_ub <= 0xffffff,
-                          src0_ub <= 0x7fffff);
+                          nir_src_as_uint(instr->src[1].src), src0_ub);
          } else if ((src0_ub <= UINT16_MAX || src1_ub <= UINT16_MAX) &&
                     ctx->program->gfx_level >= GFX9) {
             bool swap = src0_ub <= UINT16_MAX;
             Temp src0 = get_alu_src(ctx, instr->src[swap]);
             Temp src1 = get_alu_src(ctx, instr->src[!swap]);
             bld.vop3(aco_opcode::p_v_mad_u32_u32_u16, Definition(dst), src0, src1, Operand::c32(0));
+         } else if ((src0_ub <= 0xff'ffffu || src1_ub <= 0xff'ffffu) &&
+                    ctx->program->gfx_level >= GFX8 && ctx->program->gfx_level < GFX11) {
+            bool swap = src0_ub <= 0xff'ffffu;
+            Temp src0 = get_alu_src(ctx, instr->src[swap]);
+            Temp src1 = get_alu_src(ctx, instr->src[!swap]);
+            bld.v_mul_u32_u32_u24(Definition(dst), src0, src1);
          } else {
             bld.v_mul_u32(Definition(dst), get_alu_src(ctx, instr->src[0]),
                           get_alu_src(ctx, instr->src[1]));
@@ -3272,6 +3288,12 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
             bld.pseudo(aco_opcode::p_insert, Definition(dst), bld.def(s1, scc), src1,
                        Operand::c32(1), Operand::c32(16));
          }
+      } else if (instr->src[0].src.ssa == instr->src[1].src.ssa &&
+                 (instr->src[0].swizzle[0] & 0x1) == 0 && (instr->src[1].swizzle[0] & 0x1) == 1 &&
+                 (instr->src[0].swizzle[0] & ~0x1) == (instr->src[1].swizzle[0] & ~0x1)) {
+         bld.copy(Definition(dst),
+                  emit_extract_vector(ctx, get_ssa_temp(ctx, instr->src[0].src.ssa),
+                                      instr->src[0].swizzle[0] / 2, s1));
       } else if (ctx->program->gfx_level >= GFX9) {
          bld.sop2(aco_opcode::s_pack_ll_b32_b16, Definition(dst), src0, src1);
       } else {

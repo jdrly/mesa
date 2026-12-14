@@ -9,7 +9,7 @@
 /**
  * \file pvr_iface.h
  *
- * \brief USC program interface.
+ * \brief USC/PDS program interface.
  */
 
 /** Query availability shader data; shared registers. */
@@ -172,6 +172,21 @@ enum pvr_idfwdf_sr_data {
 #define PVR_SLICED_VIEW_OFFSET_LENGTH 16U
 #define PVR_SLICED_VIEW_COUNT_OFFSET 16U
 #define PVR_SLICED_VIEW_COUNT_LENGTH 16U
+
+/**/
+
+/** VDM ptemps. */
+enum pvr_vdm_ptemp {
+   PVR_VDM_PTEMP_BASE_VERTEX = 0,
+   PVR_VDM_PTEMP_BASE_INSTANCE = 1,
+   PVR_VDM_PTEMP_DRAW_INDEX = 3,
+   PVR_VDM_PTEMP_VIEW_INDEX_OUT = 4,
+};
+
+/** CDM ptemps. */
+enum pvr_cdm_ptemp {
+   PVR_CDM_PTEMP_FENCE = 0,
+};
 
 /* PDSC XFB main patch IDs */
 

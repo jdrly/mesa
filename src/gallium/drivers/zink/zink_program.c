@@ -2365,6 +2365,26 @@ zink_fs_lowers_depth_bias(const struct zink_context *ctx)
    }
 }
 
+/* the layout of the depth lower_depth_bias_fs writes
+ *
+ * The shader writes saturate(z + bias). The slope term is never negative, so the bias has the
+ * sign of the constant for every fragment when the factor is 0 or has that sign too, and the
+ * clamp only bounds it on the side of 0. Rounding and saturation keep the sum on the side of z
+ * while z is in [0, 1], which depth clamping and disabled depth clipping do not ensure. An
+ * infinite factor times a zero slope is NaN, which saturates to 0.
+ */
+static enum gl_frag_depth_layout
+zink_depth_bias_layout(const struct zink_rasterizer_state *rs)
+{
+   if (rs->hw_state.depth_clamp || !rs->hw_state.depth_clip || !isfinite(rs->offset_scale))
+      return FRAG_DEPTH_LAYOUT_ANY;
+   if (rs->offset_units > 0.0f && rs->offset_scale >= 0.0f)
+      return FRAG_DEPTH_LAYOUT_GREATER;
+   if (rs->offset_units < 0.0f && rs->offset_scale <= 0.0f)
+      return FRAG_DEPTH_LAYOUT_LESS;
+   return FRAG_DEPTH_LAYOUT_ANY;
+}
+
 bool
 zink_set_fs_key_depth_bias(struct zink_context *ctx, bool lower)
 {
@@ -2374,12 +2394,23 @@ zink_set_fs_key_depth_bias(struct zink_context *ctx, bool lower)
       ctx->gfx_pipeline_state.depth_bias_persample = per_sample;
       zink_gfx_mesh_pipeline_state_dirty(ctx);
    }
-   if (lower == zink_get_fs_base_key(ctx)->lower_depth_bias)
+   const struct zink_fs_key_base *fs = zink_get_fs_base_key(ctx);
+   const uint8_t layout = lower ? zink_depth_bias_layout(ctx->rast_state) : FRAG_DEPTH_LAYOUT_NONE;
+   if (lower == fs->lower_depth_bias && (!lower || layout == fs->depth_bias_layout))
       return false;
-   zink_set_fs_base_key(ctx)->lower_depth_bias = lower;
+   struct zink_fs_key_base *key = zink_set_fs_base_key(ctx);
+   key->lower_depth_bias = lower;
+   if (lower)
+      key->depth_bias_layout = layout;
+   else
+      /* the byte holds the point coord bits again */
+      zink_set_fs_point_coord_key(ctx);
    /* a program with a generated geometry shader takes the full keys (zink_gfx_program_update) */
-   if (zink_screen(ctx->base.screen)->optimal_keys)
-      ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs.base.lower_depth_bias = lower;
+   if (zink_screen(ctx->base.screen)->optimal_keys) {
+      struct zink_fs_key_base *full = &ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs.base;
+      full->lower_depth_bias = lower;
+      full->depth_bias_layout = layout;
+   }
    zink_mark_atom_dirty(ctx, ZINK_ATOM_DEPTH_BIAS);
    return true;
 }
@@ -2761,7 +2792,8 @@ gfx_draw_variant_job(void *data, void *gdata, int thread_index)
       }
       prog->draw_variant_objs[stage] = zm->obj;
    }
-   if (prog->libs && !screen->info.have_EXT_shader_object) {
+   /* only the graphics pipeline library path uses the library; without it the draw compiles the pipeline from the modules */
+   if (prog->libs && screen->info.have_EXT_graphics_pipeline_library && !screen->info.have_EXT_shader_object) {
       simple_mtx_lock(&prog->libs->lock);
       create_pipeline_lib(screen, prog, &state, prog->draw_variant_objs);
       simple_mtx_unlock(&prog->libs->lock);

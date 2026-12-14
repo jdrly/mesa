@@ -48,7 +48,7 @@ void ac_llvm_context_init(struct ac_llvm_context *ctx, struct ac_llvm_compiler *
    ctx->exports_color_null = exports_color_null;
    ctx->exports_mrtz = exports_mrtz;
    ctx->module = ac_create_module(compiler->tm, ctx->context);
-   ctx->builder = ac_create_builder(ctx->context, float_mode);
+   ctx->builder = ac_create_builder(ctx->module, float_mode);
 
    ctx->voidt = LLVMVoidTypeInContext(ctx->context);
    ctx->i1 = LLVMInt1TypeInContext(ctx->context);
@@ -1078,6 +1078,13 @@ LLVMValueRef ac_build_safe_tbuffer_load(struct ac_llvm_context *ctx, LLVMValueRe
    const bool no_merge = LLVM_VERSION_MAJOR >= 22 && LLVM_VERSION_MAJOR <= 23 &&
                          vtx_info->chan_byte_size && vtx_info->chan_byte_size < 4;
 
+   /* LLVM can only select 16-bit integer typed loads since LLVM 95ffe166e19a ("[AMDGPU] Support
+    * i16 element types for tbuffer D16 load/store"). 16-bit vertex inputs are only supported
+    * on chips with D16.
+    */
+   assert(channel_bit_size != 16 || ctx->gfx_level >= GFX8);
+   const bool use_d16 = LLVM_VERSION_MAJOR >= 24 && channel_bit_size == 16;
+
    /* Split the specified load into several MTBUF instructions,
     * according to a safe fetch size determined by aligmnent information.
     */
@@ -1099,20 +1106,16 @@ LLVMValueRef ac_build_safe_tbuffer_load(struct ac_llvm_context *ctx, LLVMValueRe
                          LLVMConstInt(ctx->i32, i * vtx_info->chan_byte_size, 0), "");
       LLVMValueRef item =
          ac_build_tbuffer_load(ctx, rsrc, vidx, fetch_voffset, soffset,
-                               fetch_num_channels, fetch_format, ctx->i32,
+                               fetch_num_channels, fetch_format, use_d16 ? ctx->i16 : ctx->i32,
                                access, can_speculate, no_merge);
       result = ac_build_concat(ctx, result, item);
    }
 
-   /* 
-    * LLVM is not able to select 16-bit typed loads. Load 32-bit values instead and
-    * manually truncate them to the required size.
-    * TODO: Do this in NIR instead.
-    */
+   /* Without D16, load 32-bit values and manually truncate them to the required size. */
    const struct util_format_description *desc = util_format_description(format);
    bool is_float = !desc->channel[0].pure_integer;
 
-   if (channel_bit_size == 16) {
+   if (channel_bit_size == 16 && !use_d16) {
       LLVMValueRef channels[4];
       for (unsigned i = 0; i < num_channels; i++) {
          LLVMValueRef channel = result;
@@ -2380,7 +2383,11 @@ LLVMValueRef ac_build_alloca_undef(struct ac_llvm_context *ac, LLVMTypeRef type,
    LLVMValueRef function = LLVMGetBasicBlockParent(current_block);
    LLVMBasicBlockRef first_block = LLVMGetEntryBasicBlock(function);
    LLVMValueRef first_instr = LLVMGetFirstInstruction(first_block);
+#if LLVM_VERSION_MAJOR >= 24
+   LLVMBuilderRef first_builder = LLVMCreateBuilderForModule(ac->module);
+#else
    LLVMBuilderRef first_builder = LLVMCreateBuilderInContext(ac->context);
+#endif
    LLVMValueRef res;
 
    if (first_instr) {
@@ -3506,12 +3513,13 @@ struct ac_llvm_pointer ac_build_main(const struct ac_shader_args *args, struct a
    LLVMTypeRef arg_types[AC_MAX_ARGS];
    enum ac_arg_regfile arg_regfiles[AC_MAX_ARGS];
 
-   /* ring_offsets doesn't have a corresponding function parameter because LLVM can allocate it
-    * itself for scratch memory purposes and gives us access through llvm.amdgcn.implicit.buffer.ptr
-    */
+   /* If LLVM reserves ring_offsets, read them through llvm.amdgcn.implicit.buffer.ptr. */
+   const bool implicit_ring_offsets =
+      args->ring_offsets.used && ac_llvm_reserves_ring_offsets(ctx->gfx_level);
+
    unsigned arg_count = 0;
    for (unsigned i = 0; i < args->arg_count; i++) {
-      if (args->ring_offsets.used && i == args->ring_offsets.arg_index) {
+      if (implicit_ring_offsets && i == args->ring_offsets.arg_index) {
          ctx->ring_offsets_index = i;
          continue;
       }
@@ -3542,7 +3550,7 @@ struct ac_llvm_pointer ac_build_main(const struct ac_shader_args *args, struct a
       }
    }
 
-   if (args->ring_offsets.used) {
+   if (implicit_ring_offsets) {
       ctx->ring_offsets =
          ac_build_intrinsic(ctx, "llvm.amdgcn.implicit.buffer.ptr",
                             LLVMPointerTypeInContext(ctx->context, AC_ADDR_SPACE_CONST), NULL, 0, 0);

@@ -1478,6 +1478,12 @@ DEFINE_ALIAS_FUNCTION(count_VkMemoryDedicatedRequirements, count_VkMemoryDedicat
 DEFINE_ALIAS_FUNCTION(count_VkMemoryDedicatedAllocateInfo, count_VkMemoryDedicatedAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void count_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    uint32_t featureBits, VkStructureType rootType,
+    const VkPhysicalDeviceShaderBfloat16FeaturesKHR* toCount, size_t* count);
+
+#endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(count_VkBufferMemoryRequirementsInfo2,
                       count_VkBufferMemoryRequirementsInfo2KHR)
@@ -1781,6 +1787,20 @@ DEFINE_ALIAS_FUNCTION(count_VkPipelineCreateFlags2CreateInfo,
                       count_VkPipelineCreateFlags2CreateInfoKHR)
 
 DEFINE_ALIAS_FUNCTION(count_VkBufferUsageFlags2CreateInfo, count_VkBufferUsageFlags2CreateInfoKHR)
+
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void count_VkCooperativeMatrixPropertiesKHR(uint32_t featureBits, VkStructureType rootType,
+                                            const VkCooperativeMatrixPropertiesKHR* toCount,
+                                            size_t* count);
+
+void count_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    uint32_t featureBits, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixFeaturesKHR* toCount, size_t* count);
+
+void count_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    uint32_t featureBits, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixPropertiesKHR* toCount, size_t* count);
 
 #endif
 #ifdef VK_KHR_vertex_attribute_divisor
@@ -2149,6 +2169,36 @@ void count_VkPhysicalDeviceExtendedDynamicStateFeaturesEXT(
     const VkPhysicalDeviceExtendedDynamicStateFeaturesEXT* toCount, size_t* count);
 
 #endif
+#ifdef VK_EXT_host_image_copy
+DEFINE_ALIAS_FUNCTION(count_VkPhysicalDeviceHostImageCopyFeatures,
+                      count_VkPhysicalDeviceHostImageCopyFeaturesEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkPhysicalDeviceHostImageCopyProperties,
+                      count_VkPhysicalDeviceHostImageCopyPropertiesEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkMemoryToImageCopy, count_VkMemoryToImageCopyEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkImageToMemoryCopy, count_VkImageToMemoryCopyEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkCopyMemoryToImageInfo, count_VkCopyMemoryToImageInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkCopyImageToMemoryInfo, count_VkCopyImageToMemoryInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkCopyImageToImageInfo, count_VkCopyImageToImageInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkHostImageLayoutTransitionInfo,
+                      count_VkHostImageLayoutTransitionInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkSubresourceHostMemcpySize, count_VkSubresourceHostMemcpySizeEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkHostImageCopyDevicePerformanceQuery,
+                      count_VkHostImageCopyDevicePerformanceQueryEXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkSubresourceLayout2, count_VkSubresourceLayout2EXT)
+
+DEFINE_ALIAS_FUNCTION(count_VkImageSubresource2, count_VkImageSubresource2EXT)
+
+#endif
 #ifdef VK_EXT_shader_demote_to_helper_invocation
 DEFINE_ALIAS_FUNCTION(count_VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures,
                       count_VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT)
@@ -2254,10 +2304,6 @@ void count_VkPhysicalDeviceImageCompressionControlFeaturesEXT(
 void count_VkImageCompressionControlEXT(uint32_t featureBits, VkStructureType rootType,
                                         const VkImageCompressionControlEXT* toCount, size_t* count);
 
-DEFINE_ALIAS_FUNCTION(count_VkSubresourceLayout2, count_VkSubresourceLayout2EXT)
-
-DEFINE_ALIAS_FUNCTION(count_VkImageSubresource2, count_VkImageSubresource2EXT)
-
 void count_VkImageCompressionPropertiesEXT(uint32_t featureBits, VkStructureType rootType,
                                            const VkImageCompressionPropertiesEXT* toCount,
                                            size_t* count);
@@ -2335,6 +2381,9 @@ void count_VkDebugMetadataGuestThreadIdGOOGLE(uint32_t featureBits, VkStructureT
 void count_VkGuestCapabilitiesGOOGLE(uint32_t featureBits, VkStructureType rootType,
                                      const VkGuestCapabilitiesGOOGLE* toCount, size_t* count);
 
+void count_VkHostPointerResolveGOOGLE(uint32_t featureBits, VkStructureType rootType,
+                                      const VkHostPointerResolveGOOGLE* toCount, size_t* count);
+
 void count_VkDebugMetadataGOOGLE(uint32_t featureBits, VkStructureType rootType,
                                  const VkDebugMetadataGOOGLE* toCount, size_t* count);
 
@@ -2347,6 +2396,12 @@ void count_VkPhysicalDeviceBorderColorSwizzleFeaturesEXT(
 void count_VkSamplerBorderColorComponentMappingCreateInfoEXT(
     uint32_t featureBits, VkStructureType rootType,
     const VkSamplerBorderColorComponentMappingCreateInfoEXT* toCount, size_t* count);
+
+#endif
+#ifdef VK_EXT_non_seamless_cube_map
+void count_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+    uint32_t featureBits, VkStructureType rootType,
+    const VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* toCount, size_t* count);
 
 #endif
 #ifdef VK_EXT_image_compression_control_swapchain

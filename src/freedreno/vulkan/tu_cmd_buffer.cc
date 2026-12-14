@@ -102,7 +102,7 @@ tu_cmd_buffer_status_gpu_write(struct tu_cmd_buffer *cmd_buffer,
 }
 
 static void
-tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
+tu_emit_rb_done_ts(struct tu_cs *cs, uint32_t onchip_addr, uint32_t value)
 {
    tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
    tu_cs_emit(cs, CP_EVENT_WRITE7_0(
@@ -111,7 +111,13 @@ tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
       .write_dst = EV_DST_ONCHIP,
       .write_enabled = true).value);
    tu_cs_emit_qw(cs, onchip_addr);
-   tu_cs_emit(cs, seqno);
+   tu_cs_emit(cs, value);
+}
+
+static void
+tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno, bool clear)
+{
+   tu_emit_rb_done_ts(cs, onchip_addr, seqno);
 
    tu_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
    tu_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP));
@@ -119,6 +125,38 @@ tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
    tu_cs_emit(cs, CP_WAIT_REG_MEM_3_REF(seqno));
    tu_cs_emit(cs, CP_WAIT_REG_MEM_4_MASK(~0u));
    tu_cs_emit(cs, CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(2));
+
+   if (clear)
+      tu_emit_rb_done_ts(cs, onchip_addr, 0);
+}
+
+/* Wait until the writes of all previously issued events that write through
+ * RB_DONE_TS (e.g. RB_DONE_TS writes or ZPASS_DONE accumulation) have landed.
+ * The only way to wait for them is to wait on a value they wrote, however we
+ * don't know the value nor can rely on the previous value being zero. So we
+ * have to issue our own RB_DONE_TS with a known value and wait for it.
+ */
+void
+tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
+{
+   static uint32_t seqno = 0;
+   uint32_t value = p_atomic_add_return(&seqno, 1);
+   /* 0 is the cleared value. */
+   if (value == 0)
+      value = p_atomic_add_return(&seqno, 1);
+
+   if (threads & CP_SET_THREAD_BR) {
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
+      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_RB_DONE_BARRIER, value, clear);
+      tu_cond_exec_end(cs);
+   }
+
+   if (threads & CP_SET_THREAD_BV) {
+      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
+      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_RB_DONE_BARRIER, value, clear);
+      tu_cond_exec_end(cs);
+   }
 }
 
 template <chip CHIP>
@@ -130,25 +168,9 @@ tu_clone_trace_range(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (u_trace_iterator_equal(begin, end))
       return;
 
-   /* The only way to wait for tracepoint's RB_DONE_TS completion on A7XX+ is to wait
-    * on a value it written, however neither we know the value tracepoint writes,
-    * nor we can rely on previous value being zero. So we have to issue our own
-    * RB_DONE_TS with known value and wait for it.
-    */
-    /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
-    if constexpr (CHIP >= A7XX) {
-      static uint32_t seqno = 0;
-      uint32_t value = p_atomic_add_return(&seqno, 1);
-
-      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
-      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_U_TRACE_BARRIER, value);
-      tu_cond_exec_end(cs);
-
-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
-      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_U_TRACE_BARRIER, value);
-      tu_cond_exec_end(cs);
-   }
+   /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
+   if constexpr (CHIP >= A7XX)
+      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BOTH, false);
 
    tu_cs_emit_wfi(cs);
    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
@@ -284,6 +306,43 @@ tu_emit_vis_stream_patchpoint(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
    util_dynarray_append(&cmd->vis_stream_patchpoints, patchpoint);
    tu_cs_emit_qw(cs, offset);
+}
+
+/* A simultaneous-use command buffer's vis stream patchpoints are written on
+ * the GPU right before it runs, which the CP misses if it has already
+ * prefetched the IB1 holding them. So emit the patched packets into an IB2,
+ * which is only fetched once it's called. A secondary's are also written on
+ * the GPU when a simultaneous-use primary executes it, which it can't know.
+ */
+static struct tu_cs *
+tu_vis_stream_patch_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs, struct tu_cs *patch_cs, uint32_t size)
+{
+   if (!(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+      return cs;
+
+   tu_cs_set_writeable(&cmd->sub_cs, true);
+   tu_cs_begin_sub_stream(&cmd->sub_cs, size, patch_cs);
+   return patch_cs;
+}
+
+static void
+tu_vis_stream_patch_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs, struct tu_cs *patch_cs)
+{
+   if (patch_cs == cs)
+      return;
+
+   struct tu_cs_entry entry = tu_cs_end_sub_stream(&cmd->sub_cs, patch_cs);
+   tu_cs_set_writeable(&cmd->sub_cs, false);
+   if (entry.size)
+      tu_cs_emit_ib(cs, &entry);
+}
+
+template <chip CHIP>
+static uint32_t
+tu_vsc_size()
+{
+   return CHIP == A6XX ? 9 : 10;
 }
 
 template <chip CHIP>
@@ -436,7 +495,7 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
       tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
    }
    if (CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE) &&
-       cmd_buffer->device->physical_device->info->props.has_rt_workaround)
+       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround))
       tu_emit_rt_workaround<CHIP>(cmd_buffer, cs);
    if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES)
       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
@@ -1601,13 +1660,10 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
    tu_set_render_mode<CHIP>(cs, { .mode = RM6_BIN_RENDER_START, .uses_gmem = true });
 
    if (CHIP == A6XX && cmd->device->physical_device->has_preemption) {
-      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, true);
-
-      tu_emit_vsc<CHIP>(cmd, &cmd->cs);
-
-      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, false);
+      struct tu_cs patch_cs;
+      struct tu_cs *vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>());
+      tu_emit_vsc<CHIP>(cmd, vsc_cs);
+      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
    }
 
    unsigned views = tu_fdm_num_layers(cmd);
@@ -2222,7 +2278,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
                         ? A6XX_SP_CHICKEN_BITS_EOLM_ENABLE
                         : 0);
             break;
-         case REG_A7XX_SP_CHICKEN_BITS_2:
+         case SP_CHICKEN_BITS_2(A7XX).reg:
             if (phys_dev->info->props.has_independent_icache_miss &&
                 dev->instance->drirc.perf.independent_icache_miss)
                value |= A7XX_SP_CHICKEN_BITS_2_INDEPENDENT_ICACHE_MISS;
@@ -3654,13 +3710,10 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        * emits the preamble lazily. We chose the per-bin approach but blob's
        * should be a better one.
        */
-       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, true);
-
-      tu_emit_vsc<CHIP>(cmd, cs);
-
-       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, false);
+      struct tu_cs patch_cs;
+      struct tu_cs *vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>());
+      tu_emit_vsc<CHIP>(cmd, vsc_cs);
+      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
 
       tu6_emit_bin_size<CHIP>(cs, tiling->tile0.width, tiling->tile0.height,
                               {
@@ -3707,17 +3760,17 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        * preemption. On a7xx this is considered part of the vis stream that
        * requires a patchpoint.
        */
-      if (CHIP >= A7XX &&
-          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
-         tu_cs_set_writeable(cs, true);
+      struct tu_cs patch_cs;
+      struct tu_cs *vsc_cs = CHIP >= A7XX ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 4) : cs;
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
-                     CP_REG_TO_MEM_0_CNT(32));
+      tu_cs_emit_pkt7(vsc_cs, CP_REG_TO_MEM, 3);
+      tu_cs_emit(vsc_cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) | CP_REG_TO_MEM_0_CNT(32));
       if (CHIP >= A7XX)
-         tu_emit_vis_stream_patchpoint(cmd, cs, cmd->vsc_state_offset);
+         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
       else
-         tu_cs_emit_qw(cs, global_iova(cmd, vsc_state));
+         tu_cs_emit_qw(vsc_cs, global_iova(cmd, vsc_state));
+
+      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
 
       if (CHIP >= A7XX) {
          uint32_t num_vsc_pipes = phys_dev->info->num_vsc_pipes;
@@ -3753,20 +3806,22 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
             /* Wait for the BV to be done for this render pass. */
             tu_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 1);
             tu_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV));
-
-            /* Emit vis stream on BR */
-            tu_emit_vsc<CHIP>(cmd, cs);
          }
 
-         tu_cs_emit_pkt7(cs, CP_MEM_TO_OC_MEM, 4);
-         tu_cs_emit(cs, num_vsc_pipes); /* count */
-         tu_cs_emit(cs, 0); /* offset */
-         tu_emit_vis_stream_patchpoint(cmd, cs, cmd->vsc_state_offset);
-      }
+         /* The VSC and CP_MEM_TO_OC_MEM */
+         vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>() + 5);
 
-      if (CHIP >= A7XX &&
-          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
-         tu_cs_set_writeable(cs, false);
+         /* Emit vis stream on BR */
+         if (use_binning)
+            tu_emit_vsc<CHIP>(cmd, vsc_cs);
+
+         tu_cs_emit_pkt7(vsc_cs, CP_MEM_TO_OC_MEM, 4);
+         tu_cs_emit(vsc_cs, num_vsc_pipes); /* count */
+         tu_cs_emit(vsc_cs, 0);             /* offset */
+         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
+
+         tu_vis_stream_patch_end(cmd, cs, vsc_cs);
+      }
    } else if (CHIP >= A7XX) {
       /* Earlier we disabled concurrent binning to make LRZ fast-clear work
        * with no HW binning, now re-enable it while staying on BR.
@@ -4276,7 +4331,7 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
       }
    }
 
-   tu_cs_init(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 4096, "cmd cs");
+   tu_cs_init_ib1(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 4096, "cmd cs");
    tu_cs_init(&cmd_buffer->draw_cs, device, TU_CS_MODE_GROW, 4096, "draw cs");
    tu_cs_init(&cmd_buffer->tile_store_cs, device, TU_CS_MODE_GROW, 2048, "tile store cs");
    tu_cs_init(&cmd_buffer->draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "draw epilogue cs");
@@ -4894,7 +4949,9 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
       descriptors_state->set_iova[idx] = set ?
          (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
 
-      if (cmd->device->physical_device->compiler_options.enable_ssbo_emulation)
+      /* Compute consts are emitted on every dispatch. */
+      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
+          cmd->state.program->uses_bindless_base_addrs)
          cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
 
       if (!set)
@@ -4964,8 +5021,8 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
                         va += offset;
 
                         if (cmd->device->physical_device->compiler_options.enable_ssbo_emulation) {
-                           dst_desc[11] = va;
-                           dst_desc[12] = va >> 32;
+                           dst_desc[FDL6_EMULATED_SSBO_ADDR_DWORD] = va;
+                           dst_desc[FDL6_EMULATED_SSBO_ADDR_DWORD + 1] = va >> 32;
                         }
 
                         unsigned new_offset = (va & 0x3f) >> offset_shift;
@@ -5070,7 +5127,9 @@ tu_set_descriptor_buffer_offsets(
           info->pOffsets[i]) |
          BINDLESS_DESCRIPTOR_64B;
 
-      if (cmd->device->physical_device->compiler_options.enable_ssbo_emulation ||
+      /* Compute consts are emitted on every dispatch. */
+      if ((bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
+           cmd->state.program->uses_bindless_base_addrs) ||
           set_layout->has_inline_uniforms)
          cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
    }
@@ -5355,6 +5414,9 @@ tu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                      { .cnt = 1, .wait_cache_flush = true });
 
       if (offset) {
+         /* Without a WFI, CP_REG_RMW may read a stale value. */
+         tu_cs_emit_wfi(cs);
+
          cs->rmw(VPC_SO_BUFFER_OFFSET(CHIP, idx), {
             .src1_add = true,
             .src0 = 0xffffffff,
@@ -5464,7 +5526,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
    if (cmd_buffer->state.pass) {
       tu_clean_all_pending(&cmd_buffer->state.renderpass_cache);
       tu_emit_cache_flush_renderpass<CHIP>(cmd_buffer);
-   } else {
+   }
+
+   /* A suspended chain is rendered after cs, so in order to not lose the flushes - do them here. */
+   if (!cmd_buffer->state.pass ||
+       cmd_buffer->state.suspend_resume == SR_IN_CHAIN ||
+       cmd_buffer->state.suspend_resume == SR_IN_CHAIN_AFTER_PRE_CHAIN) {
       tu_clean_all_pending(&cmd_buffer->state.cache);
       cmd_buffer->state.cache.flush_bits |=
          TU_CMD_FLAG_CCU_CLEAN_COLOR |
@@ -5650,7 +5717,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 
    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
                                      &gfx_pipeline->dynamic_state);
-   cmd->state.program = pipeline->program;
+   cmd->state.program = &pipeline->program;
 
    cmd->state.load_state = pipeline->load_state;
    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
@@ -6557,8 +6624,12 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          /* If this cmdbuf itself can be used multiple times in a submit then
           * its patchpoint will also be updated on the GPU.
           */
-         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-            tu_cs_set_writeable(cs, true);
+         uint32_t patchpoint_count =
+            util_dynarray_num_elements(&secondary->vis_stream_patchpoints, struct tu_vis_stream_patchpoint);
+         struct tu_cs patch_cs;
+         struct tu_cs *write_cs = simultaneous_use && patchpoint_count
+                                     ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 5 * patchpoint_count)
+                                     : cs;
 
          util_dynarray_foreach (&secondary->vis_stream_patchpoints,
                                 struct tu_vis_stream_patchpoint,
@@ -6568,20 +6639,19 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
             patchpoint.render_pass_idx += cmd->state.tile_render_pass_count;
 
             if (simultaneous_use) {
-               tu_cs_reserve_space(cs, 5);
-               tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
-               tu_cs_emit_qw(cs, patchpoint.iova);
-               patchpoint.iova = tu_cs_get_cur_iova(cs);
-               patchpoint.data = cs->cur;
-               tu_cs_emit_qw(cs, 0);
+               tu_cs_reserve_space(write_cs, 5);
+               tu_cs_emit_pkt7(write_cs, CP_MEM_WRITE, 4);
+               tu_cs_emit_qw(write_cs, patchpoint.iova);
+               patchpoint.iova = tu_cs_get_cur_iova(write_cs);
+               patchpoint.data = write_cs->cur;
+               tu_cs_emit_qw(write_cs, 0);
             }
 
             util_dynarray_append(&cmd->vis_stream_patchpoints,
                                  patchpoint);
          }
 
-         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-            tu_cs_set_writeable(cs, false);
+         tu_vis_stream_patch_end(cmd, cs, write_cs);
 
          if (simultaneous_use) {
             tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
@@ -8061,7 +8131,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
    uint32_t dwords = 0;
    const struct tu_push_constant_range *shared_consts =
       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
-      &cmd->state.program.shared_consts;
+      &cmd->state.program->shared_consts;
 
    dwords = tu6_const_size(cmd, shared_consts, compute);
 
@@ -8098,7 +8168,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
          const struct tu_program_descriptor_linkage *link =
-            &cmd->state.program.link[type];
+            &cmd->state.program->link[type];
          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
                                         &link->const_state,
                                         static_cast<mesa_shader_stage>(type),
@@ -8248,8 +8318,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
    uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
    if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
       return false;
-   unsigned depth_idx =
-      (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + 1;
+   unsigned depth_idx = (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + TU_DYN_INPUT_ATT_OFFSET;
    return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
 }
 
@@ -8348,7 +8417,7 @@ static uint32_t
 fs_params_offset(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
+      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
    const struct ir3_const_state *const_state = &link->const_state;
 
    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
@@ -8367,7 +8436,7 @@ static uint32_t
 fs_params_size(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
+      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
    const struct ir3_const_state *const_state = &link->const_state;
 
    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
@@ -8625,16 +8694,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                 /* note: draw_count is 0 for indirect */
                 uint32_t draw_count)
 {
-   const struct tu_program_state *program = &cmd->state.program;
+   const struct tu_program_state *program = cmd->state.program;
    struct tu_render_pass_state *rp = &cmd->state.rp;
 
    trace_start_draw(
       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
-      cmd->state.program.stage_blake3[MESA_SHADER_VERTEX],
-      cmd->state.program.stage_blake3[MESA_SHADER_TESS_CTRL],
-      cmd->state.program.stage_blake3[MESA_SHADER_TESS_EVAL],
-      cmd->state.program.stage_blake3[MESA_SHADER_GEOMETRY],
-      cmd->state.program.stage_blake3[MESA_SHADER_FRAGMENT]);
+      const_cast<char *>(program->stage_blake3[MESA_SHADER_VERTEX]),
+      const_cast<char *>(program->stage_blake3[MESA_SHADER_TESS_CTRL]),
+      const_cast<char *>(program->stage_blake3[MESA_SHADER_TESS_EVAL]),
+      const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
+      const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
 
    /* Emit state first, because it's needed for bandwidth calculations */
    uint32_t dynamic_draw_state_dirty = 0;
@@ -8706,8 +8775,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
          cmd->vk.dynamic_graphics_state.ia.primitive_restart_index));
    }
 
-   if (cmd->device->physical_device->info->props.has_rt_workaround &&
-       cmd->state.program.uses_ray_intersection) {
+   if (FD_QUIRK(cmd->device->physical_device->info, QCTDD10497382_rt_workaround) &&
+       cmd->state.program->uses_ray_intersection) {
       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
    }
 
@@ -8965,7 +9034,7 @@ static uint32_t
 vs_params_offset(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
-      &cmd->state.program.link[MESA_SHADER_VERTEX];
+      &cmd->state.program->link[MESA_SHADER_VERTEX];
    const struct ir3_const_state *const_state = &link->const_state;
 
    uint32_t param_offset =
@@ -10164,11 +10233,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
          cs->scratch_write(tu_scratch(tu_dispatch.scratch0), ~0);
 
-         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_IDLE
-          * *and* CP_WAIT_FOR_ME, which is a full pipeline stall that we don't
-          * want, so manually wait for the CP_MEM_TO_REG write to land and
-          * then skip waiting below with SKIP_WAIT_FOR_ME.
+         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_ME
+          * and on A750 CP_WAIT_FOR_IDLE (which is a full pipeline stall) that
+          * we don't want, so manually wait for the CP_MEM_TO_REG write to land
+          * and then skip waiting below with SKIP_WAIT_FOR_ME.
+          *
+          * On A8XX, the RMWs may still read a stale SP_CS_NDRANGE_1 without a WFI.
           */
+         if (CHIP >= A8XX)
+            tu_cs_emit_wfi(cs);
          tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 
          /* scratch0 = ((scratch0 & CS_NDRANGE_1) + -1
@@ -10265,7 +10338,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       }
    }
 
-   if (cmd->device->physical_device->info->props.has_rt_workaround &&
+   if (FD_QUIRK(cmd->device->physical_device->info, QCTDD10497382_rt_workaround) &&
        shader->variant->info.uses_ray_intersection) {
       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
    }

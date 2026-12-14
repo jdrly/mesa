@@ -3,7 +3,7 @@
 # checked against the engine's file. Nothing here runs on my Mac.
 #
 # build: Mach9's bin/build-mesa.sh in two stages (.github/gw2/mesa.zsh), in the engine's paths,
-#   on $RUNNER with Xcode $XCODE_VERSION and macOS 26.4. Stage 1 builds the host tools (mesa_clc,
+#   on $RUNNER with Xcode $XCODE_VERSION and macOS 27.0. Stage 1 builds the host tools (mesa_clc,
 #   vtn_bindgen2, kk_clc) against Homebrew's LLVM from $BASE_COMMIT, the commit the engine's
 #   KosmicKrisp was built from; the step fails when this commit changes one of their inputs.
 #   Stage 2 configures Mach9's whole tree (KosmicKrisp, Zink, EGL) with Mach9's options and builds
@@ -19,9 +19,8 @@
 #     against the engine's file with the structural gate (the engine's install name, rpaths,
 #     libraries, minos, exports, imports, segments, sections and named functions), checks that
 #     no __objc_selrefs entry is sparseBufferTier, and that the ICD manifest is the engine's.
-#     The engine's runner and Xcode were $ENGINE_RUNNER and $ENGINE_XCODE_VERSION. Mine aren't,
-#     since macos-26 runners stopped being assigned to my forks on 2026-11-12, so the gate is the
-#     structural one, as in my FEX and Wine forks, never byte for byte.
+#     The engine's runner and Xcode were $ENGINE_RUNNER and $ENGINE_XCODE_VERSION. I compare
+#     the structure because the patch changes the binary even with the same toolchain.
 #   - sparse_linear's cases on this commit's bridge, natively on the runner's Metal: the stand-in
 #     cases (the flag decides placementSparsePageSize, and nothing sends sparseBufferTier), and
 #     linear textures on a plain, a heap, a host memory and a sparse buffer. Where Metal's own
@@ -61,20 +60,16 @@ env:
   # always agree. The source under test stays $COMMIT.
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
   TESTS: ${{ github.workspace }}/gw2-ci/tests/gw2
-  # athei/mesa's commit Mach9 0.4.0's KosmicKrisp was built from (its version string says
-  # git-d62ee13d18), where gw2-on-mac starts
-  BASE_COMMIT: d62ee13d1802dd076267611dbbc09cddece95f9c
-  # The runner and Xcode my build uses, the build job's runs-on through the anchor
+  # I use the Mesa commit from Mach9 v0.7.0's release build (athei/mach9 run 47876076680).
+  BASE_COMMIT: 9931d345cf3f3cd0e9f0ff887026526ac9eaebf3
   RUNNER: &runner xcode-27
   XCODE_VERSION: "27.2"
-  # What Mach9's release run of v0.4.0 used (athei/mach9 run 44031759609): Xcode 26.6 (SDK 26.5,
-  # clang-2100.1.1.101) on the macos-26 image (macos-26-arm64 20261102.0473.1), its
-  # pins/redist.env and bin/lib/profile.sh (macOS 26.4)
-  ENGINE_RUNNER: macos-26
-  ENGINE_XCODE_VERSION: "26.6"
-  MESA_PYTHON_REQUIREMENTS: mako==1.4.3 markupsafe==3.0.4 packaging==26.3 pyyaml==6.0.3
-  MACH9_VERSION: v0.4.0
-  MACH9_SHA256: 3b81aac9b93d5652872673b400769ec525f3bc2f1f7e2ec82c9f851d0a0db05d
+  # Mach9 used xcode-27-arm64 20261123.0387.2, SDK 27.2 (26B118) and clang-2100.4.1.1.
+  ENGINE_RUNNER: xcode-27
+  ENGINE_XCODE_VERSION: "27.2"
+  MESA_PYTHON_REQUIREMENTS: mako==1.4.3 markupsafe==3.0.4 meson==1.12.1 packaging==26.4 pyyaml==6.0.4
+  MACH9_VERSION: v0.7.0
+  MACH9_SHA256: b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9
 
 defaults:
   run:
@@ -98,7 +93,7 @@ jobs:
     env:
       SRC: /Users/runner/work/mach9/mach9/src-mesa
       BUILD: /Users/runner/work/mach9/mach9/build/mesa
-      MACOSX_DEPLOYMENT_TARGET: "26.4"
+      MACOSX_DEPLOYMENT_TARGET: "27.0"
       ENGINE: ${{ github.workspace }}/toolchains/engine
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -208,16 +203,15 @@ jobs:
             wine/lib/external/libvulkan_kosmickrisp.dylib wine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
           find "$ENGINE" -type f -exec shasum -a 256 {} +
 
-      # Mach9's pins/brew-formulae, as far as build-mesa.sh uses them (MESA_FORMULAE, bison), and
-      # meson and ninja
-      - name: Install Homebrew's LLVM, SPIR-V tools, bison, meson and ninja
+      # Mach9's pins/brew-formulae, as far as build-mesa.sh uses them (MESA_FORMULAE, bison), and ninja
+      - name: Install Homebrew's LLVM, SPIR-V tools, bison and ninja
         run: |
-          brew install llvm spirv-llvm-translator spirv-tools bison meson ninja pkgconf
+          brew install llvm spirv-llvm-translator spirv-tools bison ninja pkgconf
           {
             echo "### Toolchain"
             echo '```'
             echo "Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p)"
-            echo "Homebrew: LLVM $(/opt/homebrew/opt/llvm/bin/llvm-config --version), $(brew list --versions spirv-llvm-translator spirv-tools bison meson ninja | paste -sd ' ' -)"
+            echo "Homebrew: LLVM $(/opt/homebrew/opt/llvm/bin/llvm-config --version), $(brew list --versions spirv-llvm-translator spirv-tools bison ninja | paste -sd ' ' -)"
             echo "python3 $(python3 -c 'import platform; print(platform.python_version())'), $MESA_PYTHON_REQUIREMENTS, macOS $MACOSX_DEPLOYMENT_TARGET"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"

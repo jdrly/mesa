@@ -7,6 +7,7 @@
 #include "kk_cmd_buffer.h"
 #include "kk_entrypoints.h"
 
+#include "kosmickrisp/bridge/mtl_encoder.h"
 #include "kosmickrisp/libkk/kk_query.h"
 
 VKAPI_ATTR void VKAPI_CALL
@@ -28,6 +29,16 @@ kk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
       range.range = MIN2(range.range, UINT32_MAX);
       gfx->xfb.buffers[firstBinding + i] = range;
    }
+}
+
+static void
+kk_xfb_barrier_after_copy(struct kk_cmd_buffer *cmd)
+{
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 }
 
 static uint64_t
@@ -66,6 +77,7 @@ kk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
 
    memset(offsets.cpu, 0, sizeof(uint32_t) * KK_MAX_XFB_BUFFERS);
 
+   bool copied = false;
    for (uint32_t i = 0; i < KK_MAX_XFB_BUFFERS; i++) {
       uint64_t counter =
          kk_xfb_counter_addr(i, firstCounterBuffer, counterBufferCount,
@@ -73,8 +85,14 @@ kk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
       if (counter) {
          libkk_copy_u32(cmd, kk_grid_1d(1), true,
                         offsets.gpu + i * sizeof(uint32_t), counter);
+         copied = true;
       }
    }
+
+   /* The geometry shader passes of the following draws read the offsets, in
+    * this encoder or a later one. */
+   if (copied)
+      kk_xfb_barrier_after_copy(cmd);
 
    gfx->xfb.offsets = offsets.gpu;
 }
@@ -92,14 +110,30 @@ kk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
    if (!gfx->xfb.offsets)
       return;
 
+   bool barrier = true;
    for (uint32_t i = 0; i < KK_MAX_XFB_BUFFERS; i++) {
       uint64_t counter =
          kk_xfb_counter_addr(i, firstCounterBuffer, counterBufferCount,
                              pCounterBuffers, pCounterBufferOffsets);
-      if (counter) {
-         libkk_copy_u32(cmd, kk_grid_1d(1), true, counter,
-                        gfx->xfb.offsets + i * sizeof(uint32_t));
+      if (!counter)
+         continue;
+
+      /* Wait for the geometry shader passes that advanced the offsets, in
+       * this encoder and earlier ones. */
+      if (barrier) {
+         mtl_compute_encoder *enc = cs_get_compute(cmd);
+         mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         if (mtl_compute_used_stages(enc) & MTL_STAGE_DISPATCH)
+            mtl_barrier_after_encoder_stages(
+               enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         barrier = false;
       }
+
+      libkk_copy_u32(cmd, kk_grid_1d(1), true, counter,
+                     gfx->xfb.offsets + i * sizeof(uint32_t));
    }
 
    gfx->xfb.offsets = 0;

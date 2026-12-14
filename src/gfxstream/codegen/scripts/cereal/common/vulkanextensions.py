@@ -91,6 +91,7 @@ SUPPORTED_DEVICE_EXTENSIONS = [
     "VK_KHR_shader_float_controls2",
     "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_vertex_attribute_divisor",
+    "VK_EXT_host_image_copy",
     "VK_EXT_pipeline_robustness",
     "VK_EXT_image_compression_control",
     "VK_EXT_image_compression_control_swapchain",
@@ -158,6 +159,7 @@ SUPPORTED_DEVICE_EXTENSIONS = [
     # b/349122558 Zink
     "VK_EXT_color_write_enable",
     "VK_EXT_primitives_generated_query",
+    "VK_EXT_non_seamless_cube_map",
 
     # Android requirements
     "VK_EXT_pipeline_protected_access",
@@ -166,4 +168,7 @@ SUPPORTED_DEVICE_EXTENSIONS = [
     "VK_KHR_maintenance8",
     "VK_KHR_maintenance9",
     "VK_KHR_swapchain_maintenance1",
+    # Compute / ML
+    "VK_KHR_cooperative_matrix",
+    "VK_KHR_shader_bfloat16",
 ]

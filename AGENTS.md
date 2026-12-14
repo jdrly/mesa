@@ -3,7 +3,7 @@
 This is my fork of Mesa for one game, Guild Wars 2, on my Apple Silicon Mac. The game runs in
 Mach9's arm64 Wine engine, whose Vulkan driver is KosmicKrisp, Mesa's driver on Metal. My app
 GW2 on Mac (jdrly/gw2-on-mac) puts my build of `libvulkan_kosmickrisp.dylib` into that engine in
-place of its own. The fork starts from athei/mesa at `d62ee13d18`, the commit Mach9 0.4.0's
+place of its own. The fork starts from athei/mesa at `9931d345cf3`, the commit Mach9 v0.7.0's
 KosmicKrisp was built from, and carries my changes for that engine on top.
 
 Its patches are written with AI. That is allowed here and nowhere upstream.
@@ -21,13 +21,15 @@ what it accepts. This fork contributes nothing, so they don't stop work here. Wh
 - Every AI-written commit says so in its body, and keeps Mesa's trailer `Generated-by: LLM`.
 - My changes stay in KosmicKrisp (`src/kosmickrisp`) and in my own files. Nothing here touches
   the directories Mesa's list named (`src/asahi`, `src/nouveau`, `src/panfrost`, `src/poly`,
-  `src/imagination`, `src/intel/compiler/jay` and the matching gallium drivers).
+  `src/imagination`, `src/intel/compiler/jay`,
+  `src/gallium/drivers/asahi`, `src/gallium/drivers/nouveau` and `src/gallium/drivers/panfrost`).
 - `docs/submittingpatches.rst` still describes Mesa's process. That process is for Mesa.
 
 ## Branches
 
 - `gw2-on-mac` is the default branch and the only one with my commits. Work branches off it as
   `<type>/<issue>-<slug>` (`feat`, `fix`, `docs`) and comes back through a squashed pull request.
+  I merge a base update without squashing so the engine commit stays reachable (ADR 0015).
   Nobody pushes to it directly.
 - `macos-patched` mirrors athei's branch of that name and gets nothing of mine.
 - The fork moves to a new athei commit only when my app moves to the Mach9 engine built from it.

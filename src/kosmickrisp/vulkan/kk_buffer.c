@@ -41,15 +41,15 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (pCreateInfo->size > pdev->info.max_buffer_size)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)
-      mtl_barriers_use_resource_alias();
-
    buffer =
       vk_buffer_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*buffer));
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    if (kk_buffer_is_sparse(buffer)) {
+      if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)
+         p_atomic_set(&dev->sparse_aliased, 1u);
+
       uint64_t size_B = align64(buffer->vk.size, KK_SPARSE_PAGE_SIZE);
       buffer->metal.handle = mtl_new_sparse_buffer(dev->mtl_handle, size_B);
       if (buffer->metal.handle == NULL) {

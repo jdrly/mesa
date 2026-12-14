@@ -368,7 +368,10 @@ static inline void
 zink_set_fs_point_coord_key(struct zink_context *ctx)
 {
    const struct zink_fs_key_base *fs = zink_get_fs_base_key(ctx);
-   bool disable = ctx->gfx_pipeline_state.rast_prim != MESA_PRIM_POINTS;
+   /* the bias holds the byte; zink_set_fs_key_depth_bias calls this again when it clears it */
+   if (fs->lower_depth_bias)
+      return;
+   bool disable = !ctx->rast_state || ctx->gfx_pipeline_state.rast_prim != MESA_PRIM_POINTS;
    uint8_t coord_replace_bits = disable ? 0 : ctx->rast_state->base.sprite_coord_enable;
    bool point_coord_yinvert = disable ? false : !!ctx->rast_state->base.sprite_coord_mode;
    if (fs->coord_replace_bits != coord_replace_bits || fs->point_coord_yinvert != point_coord_yinvert) {

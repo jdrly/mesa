@@ -254,10 +254,17 @@ bool kk_nir_lower_compute_lod_queries(nir_shader *nir);
 #define KK_ATOMIC64_LOCK_COUNT  (1u << 20)
 #define KK_ATOMIC64_LOCK_OFFSET 64u
 #define KK_ATOMIC64_SPIN_LIMIT  (1u << 25)
-#define KK_ATOMIC64_ARENA_SIZE  \
+/* Words a waiting subgroup does atomics on between two attempts on a lock,
+ * and how many it does each time.
+ */
+#define KK_ATOMIC64_PARK_COUNT  4096u
+#define KK_ATOMIC64_PARK_OPS    4u
+#define KK_ATOMIC64_PARK_OFFSET \
    (KK_ATOMIC64_LOCK_OFFSET + 4u * KK_ATOMIC64_LOCK_COUNT)
+#define KK_ATOMIC64_ARENA_SIZE  \
+   (KK_ATOMIC64_PARK_OFFSET + 4u * KK_ATOMIC64_PARK_COUNT)
 
-bool kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked);
+bool kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked, bool group);
 bool kk_nir_lower_denorm_preserve(nir_shader *nir);
 bool kk_nir_lower_denorm_preserve_ldexp(nir_shader *nir);
 bool kk_nir_lower_denorm_flush(nir_shader *nir);

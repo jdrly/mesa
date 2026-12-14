@@ -1,5 +1,5 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#339): build KosmicKrisp as Mach9 0.4.0's bin/build-mesa.sh built the
+# gw2 (jdrly/gw2-on-mac#339): build KosmicKrisp as Mach9 v0.7.0's bin/build-mesa.sh built the
 # engine's, on GitHub's runner. Only the Vulkan driver is built, out of a tree configured with
 # Mach9's options for the whole stack (Zink and EGL too), so every object the driver links is
 # compiled as the engine's was. Nothing here runs on my Mac or anywhere but the runner.
@@ -66,7 +66,7 @@ EOF
     unset MACOSX_DEPLOYMENT_TARGET
     export PKG_CONFIG_PATH=$DEPS_PREFIX/lib/pkgconfig
     export PATH=$VENV/bin:$PATH
-    meson setup "$TOOLS_BUILD" "$SRC" --native-file "$BUILD/tools-native.ini" \
+    "$VENV/bin/python3" -m mesonbuild.mesonmain setup "$TOOLS_BUILD" "$SRC" --native-file "$BUILD/tools-native.ini" \
       --buildtype=release \
       -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= \
       -Dopengl=false -Dzstd=disabled \
@@ -105,9 +105,8 @@ EOF
     # on PATH, so no library or program Homebrew happens to have changes what is built
     export PKG_CONFIG_LIBDIR=
     export NINJA=${commands[ninja]}
-    local meson=${commands[meson]}
     export PATH=$VENV/bin:/usr/bin:/bin:/usr/sbin:/sbin
-    "$meson" setup "$DRIVER_BUILD" "$SRC" --native-file "$BUILD/driver-native.ini" \
+    "$VENV/bin/python3" -m mesonbuild.mesonmain setup "$DRIVER_BUILD" "$SRC" --native-file "$BUILD/driver-native.ini" \
       --prefix="$BUILD/driver-install" \
       --buildtype=release \
       -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers=zink \

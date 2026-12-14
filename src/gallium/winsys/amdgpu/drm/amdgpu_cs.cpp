@@ -842,7 +842,7 @@ static void amdgpu_cs_destroy(struct radeon_cmdbuf *rcs)
    for (unsigned i = 0; i < ARRAY_SIZE(acs->csc); i++)
       amdgpu_destroy_cs_context(acs->aws, &acs->csc[i]);
    amdgpu_fence_reference(&acs->next_fence, NULL);
-   FREE(acs);
+   FREE_CL(acs);
 }
 
 static bool
@@ -856,7 +856,7 @@ amdgpu_cs_create(struct radeon_cmdbuf *rcs,
    struct amdgpu_ctx *ctx = (struct amdgpu_ctx*)rwctx;
    struct amdgpu_cs *acs;
 
-   acs = CALLOC_STRUCT(amdgpu_cs);
+   acs = CALLOC_STRUCT_CL(amdgpu_cs);
    if (!acs) {
       return false;
    }
@@ -1379,6 +1379,15 @@ struct cond_exec_skip_count {
    amdgpu_pkt_add_dw((uint64_t)number >> 32); \
 } while (0)
 
+#define add_dbg_count_write_data_pkt_sdma(number) do { \
+   amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_WRITE, SDMA_WRITE_SUB_OPCODE_LINEAR, 0)); \
+   amdgpu_pkt_add_dw(userq->write_data_pkt_dbg_count_va); \
+   amdgpu_pkt_add_dw(userq->write_data_pkt_dbg_count_va >> 32); \
+   amdgpu_pkt_add_dw(1); \
+   amdgpu_pkt_add_dw(number); \
+   amdgpu_pkt_add_dw((uint64_t)number >> 32); \
+} while (0)
+
 static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
                                         struct amdgpu_userq *userq,
                                         struct amdgpu_cs_context *csc,
@@ -1507,6 +1516,71 @@ static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
                                                          cond_exec_skip_counts[i].start_wptr) |
                                                          S_224_EXEC_USERQ_OVERRULE_CMD(1);
       }
+   } else if (userq->ip_type == AMD_IP_SDMA) {
+      if (aws->userq_job_log)
+         add_dbg_count_write_data_pkt_sdma(1);
+
+      /* TBD: 64bit fence dependencies support to be added when available */
+      /* FENCE_WAIT_MULTI-equivalent for SDMA packet that can wait on several fences
+       * with one packet, it waits on each dependency fence individually using POLL_REGMEM.
+       */
+      for (unsigned i = 0; i < num_fences; i++) {
+         amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_POLL_REGMEM, 0, 0) |
+                              WAIT_REG_MEM_GREATER_OR_EQUAL << 28 | SDMA_POLL_MEM);
+         amdgpu_pkt_add_dw(fence_info[i].va);
+         amdgpu_pkt_add_dw(fence_info[i].va >> 32);
+         assert(fence_info[i].value < UINT32_MAX);
+         amdgpu_pkt_add_dw((uint32_t)fence_info[i].value);
+         amdgpu_pkt_add_dw(0xffffffff);
+         amdgpu_pkt_add_dw(SDMA_POLL_INTERVAL | SDMA_POLL_RETRY_INDEFINITELY << 16);
+      }
+
+      if (aws->userq_job_log)
+         add_dbg_count_write_data_pkt_sdma(2);
+
+      /* An IB packet must end on an 8 DW boundary -- the next dword after it
+       * must land on an 8-dword boundary. Our IB packet below is 6 dwords long, 
+       * so pad with x NOPs first, such that (next_wptr + 6 + x) % 8 == 0
+       */
+      for (unsigned i = 0, pad_count = (2 - (uint32_t)amdgpu_pkt_get_next_wptr()) & 7;
+           i < pad_count; i++)
+         amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_NOP, 0, 0));
+
+      /* Indirect Buffer packet
+       */
+      assert((csc->chunk_ib[IB_MAIN].ib_bytes / 4) < (1u << 20));
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_INDIRECT_BUFFER, 0, 0));
+      amdgpu_pkt_add_dw((uint32_t)csc->chunk_ib[IB_MAIN].va_start);
+      amdgpu_pkt_add_dw(csc->chunk_ib[IB_MAIN].va_start >> 32);
+      amdgpu_pkt_add_dw((csc->chunk_ib[IB_MAIN].ib_bytes / 4));
+      amdgpu_pkt_add_dw(amdgpu_bo_get_va(userq->sdma_data.csa_bo));
+      amdgpu_pkt_add_dw(amdgpu_bo_get_va(userq->sdma_data.csa_bo) >> 32);
+
+      /* Add 9 for the two fence packets below (4 dwords each, low + high 32
+       * bits of the sequence number) plus the trailing protected fence
+       * packet (1 dword). Calculating userq_fence_seq_num this way to
+       * match with the kernel fence that is returned in the userq_wait
+       * ioctl.
+       */
+      userq->user_fence_seq_num = __next_wptr + 9;
+
+      /* SDMA release-mem equivalent (Low 32 bits)
+       */
+      assert((userq->user_fence_va & 0x3) == 0);
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_FENCE, 0, SDMA_FENCE_MTYPE_UC));
+      amdgpu_pkt_add_dw(userq->user_fence_va);
+      amdgpu_pkt_add_dw(userq->user_fence_va >> 32);
+      amdgpu_pkt_add_dw((uint32_t)userq->user_fence_seq_num);
+
+      /* High 32 bits of the 64-bit fence sequence number too,
+       */
+      assert(((userq->user_fence_va + 4) & 0x3) == 0);
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_FENCE, 0, SDMA_FENCE_MTYPE_UC));
+      amdgpu_pkt_add_dw(userq->user_fence_va + 4);
+      amdgpu_pkt_add_dw((userq->user_fence_va + 4) >> 32);
+      amdgpu_pkt_add_dw((uint32_t)(userq->user_fence_seq_num >> 32));
+
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_FENCE, SDMA_FENCE_SUB_OPCODE_PROTECTED, 0));
    } else {
       mesa_loge("amdgpu: unsupported userq ip submission = %d\n", userq->ip_type);
    }
@@ -1545,8 +1619,11 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
    syncobj_dependencies_list[num_syncobj_dependencies - 1] = aws->vm_timeline_syncobj;
    syncobj_dependencies_points[num_syncobj_dependencies - 1] = vm_timeline_point;
 
-   /* Syncobj signals. Adding 1 for cs submission fence. */
-   unsigned num_syncobj_to_signal = csc->syncobj_to_signal.num + 1;
+   /* Syncobj signals. Adding 1 for cs submission fence (has to fit in a 16bit uint) */
+   if (csc->syncobj_to_signal.num > UINT16_MAX - 1)
+      return -EINVAL;
+
+   uint16_t num_syncobj_to_signal = csc->syncobj_to_signal.num + 1;
    uint32_t *syncobj_signal_list =
       (uint32_t*)alloca(num_syncobj_to_signal * sizeof(uint32_t));
    uint64_t *syncobj_signal_points =
@@ -1623,7 +1700,8 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
     * data, need to ensure that new packets added to user queue ring buffer are updated to.
     * memory. To ensure memory is updated, mfence is used.
     */
-   *userq->wptr_bo_map = userq->next_wptr;
+   uint64_t wptr_value = amdgpu_userq_dw_to_native_unit(userq, userq->next_wptr);
+   *userq->wptr_bo_map = wptr_value;
    /* Ringing the doorbell will have gpu execute new packets that were added in user queue
     * ring buffer. Before ringing the doorbell needed to ensure that mqd data is updated to
     * memory. To ensure memory is updated, mfence is used.
@@ -1631,7 +1709,7 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
 #if DETECT_CC_GCC && (DETECT_ARCH_X86 || DETECT_ARCH_X86_64)
    asm volatile ("mfence" : : : "memory");
 #endif
-   userq->doorbell_bo_map[AMDGPU_USERQ_DOORBELL_INDEX] = userq->next_wptr;
+   userq->doorbell_bo_map[userq->doorbell_index] = wptr_value;
    r = ac_drm_userq_signal(aws->dev, &userq_signal_data);
 
    if (aws->userq_job_log) {
@@ -1993,9 +2071,8 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
    }
    simple_mtx_unlock(&aws->bo_fence_lock);
 
-#if MESA_DEBUG
    /* Prepare the buffer list. */
-   if (aws->debug_all_bos) {
+   if (unlikely(aws->debug_all_bos)) {
       /* The buffer list contains all buffers. This is a slow path that
        * ensures that no buffer is missing in the BO list.
        */
@@ -2022,7 +2099,6 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
       }
       simple_mtx_unlock(&aws->global_bo_list_lock);
    }
-#endif
 
    if (acs->ip_type == AMD_IP_GFX && queue_type != USERQ)
       aws->gfx_bo_list_counter += num_submit_real_buffers;
@@ -2121,6 +2197,17 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
    }
 
    amdgpu_cs_context_cleanup(aws, csc);
+
+   if (aws->bo_history_logfile && queue_type != USERQ) {
+      const uint64_t timestamp = os_time_get_nano();
+      fprintf(aws->bo_history_logfile, "ts=%llu, ctx=%u ip=%u, seqno=%" PRIu64 ", BOs=",
+              (long long) timestamp, acs->ctx->ctx_handle, acs->ip_type, seq_no);
+      for (unsigned i = 0; i < num_submit_real_buffers; i++) {
+         fprintf(aws->bo_history_logfile, "h=%u ", bo_list[i].bo_handle);
+      }
+      fprintf(aws->bo_history_logfile, "\n");
+      fflush(aws->bo_history_logfile);
+   }
 }
 
 /* Make sure the previous submission is completed. */

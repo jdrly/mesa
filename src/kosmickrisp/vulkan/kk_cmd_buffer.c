@@ -7,6 +7,8 @@
 
 #include "kk_cmd_buffer.h"
 
+#include <stdlib.h>
+
 #include "kk_buffer.h"
 #include "kk_cmd_pool.h"
 #include "kk_descriptor_set_layout.h"
@@ -60,19 +62,52 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->post_render_writes);
    util_dynarray_clear(&cmd->post_render_stats);
    util_dynarray_clear(&cmd->ts_resolves);
+   util_dynarray_clear(&cmd->ts_fills);
    util_dynarray_clear(&cmd->ts_stage_map);
+   cmd->ts_shared.heap = NULL;
+   cmd->ts_written = false;
    kk_timestamp_entries_release(dev, &cmd->ts_entries);
    kk_icbs_release(dev, &cmd->icbs);
 }
 
 /* Ends Metal command buffer recording and returns allocator to pool for reuse */
 static void
-end_recording(struct kk_cmd_buffer *cmd)
+end_recording(struct kk_cmd_buffer *cmd, bool flush_ts_resolves)
 {
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
    if (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING)
       return;
 
+   /* Add a barrier for all dependency chain stages for which we haven't seen
+    * actual work because we can only track within the command buffer. */
+   enum mtl_stages chained_stages_after = 0u;
+   for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.chained_stages); i++) {
+      if (!cmd->barrier.chained_stages[i])
+         continue;
+
+      chained_stages_after |= cmd->barrier.chained_stages[i];
+   }
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   if ((chained_stages_after & enabled_stages) != 0u) {
+      if (cmd->metal.compute != NULL) {
+         mtl_barrier_after_stages(
+            cmd->metal.compute, chained_stages_after,
+            enabled_stages, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      } else {
+         /* Start a new compute encoder which will flush the pending barrier. */
+         cmd->barrier.pending.after = chained_stages_after;
+         cmd->barrier.pending.before = enabled_stages;
+         cs_get_compute(cmd);
+      }
+   }
+
    cs_end(cmd);
+   /* Timestamp resolves are encoded only from vkEndCommandBuffer, after the
+    * last encoder; a reset or freed command buffer drops them. */
+   if (flush_ts_resolves)
+      kk_cmd_flush_ts_resolves(cmd);
    mtl_end_command_buffer(cmd->metal.cmd_buf);
    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
    cmd->metal.allocator = NULL;
@@ -89,7 +124,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       mtl_release(cmd->drawable);
 
    /* Ensure closed command buffer for safe returns to pool */
-   end_recording(cmd);
+   end_recording(cmd, false);
    if (cmd->metal.cmd_buf)
       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
    cmd->metal.cmd_buf = NULL;
@@ -104,6 +139,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->post_render_stats);
    util_dynarray_fini(&cmd->ts_resolves);
+   util_dynarray_fini(&cmd->ts_fills);
    util_dynarray_fini(&cmd->ts_stage_map);
    util_dynarray_fini(&cmd->ts_entries);
    util_dynarray_fini(&cmd->icbs);
@@ -137,6 +173,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
       goto alloc_fail;
 
    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+   cmd->ts_fills = UTIL_DYNARRAY_INIT;
    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
    cmd->ts_entries = UTIL_DYNARRAY_INIT;
    cmd->icbs = UTIL_DYNARRAY_INIT;
@@ -175,7 +212,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    /* Ensure closed command buffer so we can start it again */
-   end_recording(cmd);
+   end_recording(cmd, false);
    kk_cmd_release_resources(dev, cmd);
 
    cmd->uploader.bo = NULL;
@@ -184,6 +221,12 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
    memset(&cmd->state, 0, sizeof(cmd->state));
    cmd->uses_heap = false;
    cmd->keep_heap = false;
+
+   cmd->barrier.pending.after = 0u;
+   cmd->barrier.pending.before = 0u;
+   memset(cmd->barrier.chained_stages, 0, sizeof(cmd->barrier.chained_stages));
+   memset(cmd->barrier.needs_consumer_barrier, 0,
+          sizeof(cmd->barrier.needs_consumer_barrier));
 }
 
 static void
@@ -253,7 +296,7 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
-   end_recording(cmd);
+   end_recording(cmd, true);
 
    return vk_command_buffer_end(&cmd->vk);
 }
@@ -271,6 +314,52 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
       mtl_encoder_push_debug_group(encoder, label->pLabelName);
 }
 
+static void
+kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+                              mtl_command_encoder *encoder)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+
+   cmd->barrier.pending.after &= enabled_stages;
+   cmd->barrier.pending.before &= enabled_stages;
+
+   if (cmd->barrier.pending.before != 0u && cmd->barrier.pending.after != 0u) {
+      mtl_barrier_after_queue_stages(encoder, cmd->barrier.pending.after,
+                                     cmd->barrier.pending.before,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      u_foreach_bit(i, (uint32_t)cmd->barrier.pending.before) {
+         /* We won't need consumer barriers for these stages in the future. */
+         enum mtl_stages stage = (enum mtl_stages)(1u << i);
+         uint index = mtl_stage_to_index(stage);
+         cmd->barrier.needs_consumer_barrier[index] &=
+            ~cmd->barrier.pending.after;
+      }
+   }
+
+   cmd->barrier.pending.before = 0u;
+   cmd->barrier.pending.after = 0u;
+}
+
+/* Ends the run of timestamps that share a sample (kk_CmdWriteTimestamp2):
+ * the encoder that starts may do work that the next timestamp has to come
+ * after. The reports after the first of the run take its value when the
+ * timestamps are flushed (kk_cmd_flush_ts_resolves). */
+static void
+kk_ts_run_end(struct kk_cmd_buffer *cmd)
+{
+   if (cmd->ts_shared.heap && cmd->ts_shared.count > 1u) {
+      struct kk_ts_fill fill = {
+         .src_addr = cmd->ts_shared.first_addr,
+         .dst_addr = cmd->ts_shared.first_addr + sizeof(uint64_t),
+         .count = cmd->ts_shared.count - 1u,
+      };
+      util_dynarray_append(&cmd->ts_fills, fill);
+   }
+   cmd->ts_shared.heap = NULL;
+}
+
 void
 cs_start_render(struct kk_cmd_buffer *cmd)
 {
@@ -283,7 +372,9 @@ cs_start_render(struct kk_cmd_buffer *cmd)
 
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
+   kk_ts_run_end(cmd);
 
+   kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
    kk_encoder_update_debug(cmd, cmd->metal.render);
    /* Starting a new render pass means we already flushed and no barrier is
     * needed. */
@@ -321,6 +412,9 @@ cs_get_render(struct kk_cmd_buffer *cmd)
       cs_start_render(cmd);
    }
 
+   assert(cmd->barrier.pending.after == 0u);
+   assert(cmd->barrier.pending.before == 0u);
+
    return cmd->metal.render;
 }
 
@@ -329,7 +423,20 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 {
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
+      struct kk_device *dev = kk_cmd_buffer_device(cmd);
+      /* The next render encoder of the pass loads the attachments this one
+       * stores, through the same textures, which Device visibility covers.
+       * An active occlusion query accumulates into the visibility result
+       * buffer across the two encoders, and memory written through one
+       * sparse alias is read through another only with ResourceAlias. */
+      enum mtl_visibility_options visibility =
+         cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED ||
+               p_atomic_read(&dev->sparse_aliased)
+            ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
+            : MTL_VISIBILITY_OPTION_DEVICE;
       kk_apply_attachment_store_ops(cmd, true);
+      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                               MTL_STAGE_FRAGMENT, visibility);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
@@ -337,9 +444,20 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+      kk_ts_run_end(cmd);
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
+
+      for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.needs_consumer_barrier);
+           i++) {
+         cmd->barrier.needs_consumer_barrier[i] = MTL_STAGE_ALL;
+      }
+
+      kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute);
    }
+
+   assert(cmd->barrier.pending.after == 0u);
+   assert(cmd->barrier.pending.before == 0u);
 
    return cmd->metal.compute;
 }
@@ -347,28 +465,229 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 static void
 end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
 {
-   /* TODO_KOSMICKRISP This is probably overkill */
-   mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL,
-                            kk_queue_barrier_visibility(cmd));
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+   /* Resolving the counter heap is part of MTL_STAGE_BLIT, and the resolves
+    * of the timestamps this encoder wrote come after it. They read the
+    * counter heap and write the query pool BO, both the driver's own. */
+   if (cmd->ts_written)
+      mtl_barrier_after_stages(encoder, kk_enabled_stages(dev), MTL_STAGE_BLIT,
+                               MTL_VISIBILITY_OPTION_DEVICE);
+   cmd->ts_written = false;
+
    mtl_end_encoding(encoder);
    mtl_release(encoder);
+}
 
-   /* Fold the pending timestamp counter-heap resolves into `cmd_buf` */
-   util_dynarray_foreach(&cmd->ts_resolves, struct kk_ts_resolve, r) {
-      mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, r->heap, r->index,
-                                       1u, r->dst_addr);
+static int
+kk_ts_resolve_compare(const void *a, const void *b)
+{
+   const struct kk_ts_resolve *x = a, *y = b;
+   if (x->heap != y->heap)
+      return (uintptr_t)x->heap < (uintptr_t)y->heap ? -1 : 1;
+   if (x->index != y->index)
+      return x->index < y->index ? -1 : 1;
+   if (x->dst_addr != y->dst_addr)
+      return x->dst_addr < y->dst_addr ? -1 : 1;
+   return 0;
+}
+
+/* Each counter-heap resolve runs as a separate encoder that Metal inserts into
+ * the command buffer, and the GPU idles around each one. Pending resolves are
+ * therefore kept until the command buffer ends, or until a query reset or copy
+ * needs them, and runs of consecutive entries are merged into one resolve.
+ *
+ * Must be called with no encoder open, so that every timestamp write has passed
+ * its encoder's end barrier.
+ */
+void
+kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd)
+{
+   assert(!cmd->metal.render && !cmd->metal.compute);
+
+   kk_ts_run_end(cmd);
+
+   const unsigned count =
+      util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve);
+   if (!count && !util_dynarray_num_elements(&cmd->ts_fills, struct kk_ts_fill))
+      return;
+
+   struct kk_ts_resolve *r = cmd->ts_resolves.data;
+   if (count)
+      qsort(r, count, sizeof(*r), kk_ts_resolve_compare);
+
+   /* A run of consecutive heap entries can be merged only if their reports are
+    * contiguous too. Both a timestamp heap entry and a query report are one
+    * uint64_t, and reports are laid out back to back.
+    */
+   for (unsigned i = 0; i < count;) {
+      unsigned n = 1;
+      while (i + n < count && r[i + n].heap == r[i].heap &&
+             r[i + n].index == r[i].index + n &&
+             r[i + n].dst_addr == r[i].dst_addr + n * sizeof(uint64_t))
+         n++;
+      mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, r[i].heap,
+                                       r[i].index, n, r[i].dst_addr);
+      i += n;
    }
 
    util_dynarray_clear(&cmd->ts_resolves);
+
+   /* The first report of each run of timestamps that share a sample holds
+    * it now. One dispatch per run copies it into the others, after the
+    * resolves; the readers wait for MTL_STAGE_DISPATCH (kk_query_stages). */
+   if (!util_dynarray_num_elements(&cmd->ts_fills, struct kk_ts_fill))
+      return;
+
+   kk_cmd_barrier(cmd, MTL_STAGE_BLIT, MTL_STAGE_DISPATCH);
+   util_dynarray_foreach(&cmd->ts_fills, struct kk_ts_fill, f) {
+      libkk_fill_u64(cmd, kk_grid_1d(f->count), false, f->dst_addr,
+                     f->src_addr);
+   }
+   util_dynarray_clear(&cmd->ts_fills);
+   cs_end(cmd);
 }
 
+bool
+kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd)
+{
+   return util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) ||
+          util_dynarray_num_elements(&cmd->ts_fills, struct kk_ts_fill) ||
+          (cmd->ts_shared.heap && cmd->ts_shared.count > 1u);
+}
+
+void
+kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+               enum mtl_stages before_stages)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   assert(cmd->metal.render == NULL);
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   after_stages &= enabled_stages;
+   before_stages &= enabled_stages;
+
+   if (after_stages == 0u || before_stages == 0u)
+      return;
+
+   if (cmd->metal.compute) {
+      enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+
+      /* If we emit a producer barrier, we handle the stages of previous
+       * encoders there. That way we can hopefully omit the consumer barrier
+       * here more often. */
+      enum mtl_stages consumer_before_stages =
+         (used_stages & after_stages)
+            ? (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER)
+            : before_stages;
+      enum mtl_stages producer_after_stages = (used_stages & after_stages)
+                                                 ? after_stages
+                                                 : (after_stages & used_stages);
+
+      enum mtl_stages consumer_after_stages = 0u;
+      u_foreach_bit(i, (uint32_t)consumer_before_stages) {
+         /* Look for stage->stage combinations for which we haven't emitted a
+          * consumer barrier in this encoder. */
+         enum mtl_stages stage = (enum mtl_stages)(1u << i);
+         uint index = mtl_stage_to_index(stage);
+         consumer_after_stages |=
+            after_stages & cmd->barrier.needs_consumer_barrier[index];
+         cmd->barrier.needs_consumer_barrier[index] &= ~after_stages;
+      }
+      if (consumer_after_stages) {
+         /* Make work from previous encoders available for commands in this
+          * and subsequent encoders. */
+         mtl_barrier_after_queue_stages(
+            cmd->metal.compute, consumer_after_stages, consumer_before_stages,
+            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
+
+      if (producer_after_stages) {
+         /* Make work from this and previous encoders available for subsequent
+          * encoders. */
+         mtl_barrier_after_stages(cmd->metal.compute, producer_after_stages,
+                                  before_stages,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+         if (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+            /* Make work from this encoder available for future commands in this
+             * encoder. A write through one alias of sparse memory is only
+             * visible through another with resource alias visibility. */
+            enum mtl_visibility_options visibility =
+               p_atomic_read(&dev->sparse_aliased)
+                  ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
+                  : MTL_VISIBILITY_OPTION_DEVICE;
+            mtl_barrier_after_encoder_stages(
+               cmd->metal.compute, after_stages & used_stages,
+               before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER, visibility);
+         }
+      }
+   } else {
+      /* Don't start a compute encoder for the barrier, let the next encoder
+       * flush it using a consumer barrier. */
+      cmd->barrier.pending.before |= before_stages;
+      cmd->barrier.pending.after |= after_stages;
+   }
+}
+
+enum mtl_stages
+kk_cmd_add_chained_barrier_stages(struct kk_cmd_buffer *cmd,
+                                  enum mtl_stages after_stages,
+                                  enum mtl_stages before_stages)
+{
+   /*
+    * Vulkan execution dependency chains:
+    * There's two pipeline barriers: STAGE A -> STAGE B + STAGE B -> STAGE C
+    * STAGE C is guaranteed to wait for STAGE A even if there was never any work
+    * that fits STAGE B.
+    * Metal doesn't guarantee this and will just drop the barrier if there's no
+    * work for a stage. So we need to work around that.
+    */
+
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   after_stages &= enabled_stages;
+   before_stages &= enabled_stages;
+
+   /* Collect all chained stages for the stages we need to wait for */
+   enum mtl_stages chained_stages = 0u;
+   u_foreach_bit(i, (uint32_t)after_stages) {
+      enum mtl_stages stage = (enum mtl_stages)(1u << i);
+      uint index = mtl_stage_to_index(stage);
+      chained_stages |= cmd->barrier.chained_stages[index];
+   }
+
+   /* Add all chained stages to each of the stage we delay */
+   u_foreach_bit(i, (uint32_t)before_stages) {
+      enum mtl_stages stage = (enum mtl_stages)(1u << i);
+      uint index = mtl_stage_to_index(stage);
+      cmd->barrier.chained_stages[index] |=
+         (after_stages | chained_stages) & ~stage;
+   }
+   return chained_stages;
+}
+
+/* The statistics kernels add to the counters without atomics, so each one
+ * waits for the work before it, and the work after them in the encoder waits
+ * for the last. Earlier encoders are waited for once.
+ */
 static void
 kk_run_stats_ops(struct kk_cmd_buffer *cmd, const struct kk_stats_op *ops,
                  uint32_t count)
 {
+   if (count == 0)
+      return;
+
+   kk_cmd_barrier(cmd, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH);
+
    uint32_t i = 0;
    while (i < count) {
       const struct kk_stats_op *op = &ops[i];
+      if (i > 0)
+         mtl_barrier_after_encoder_stages(cs_get_compute(cmd),
+                                          MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       if (!op->draws) {
          libkk_add_u64(cmd, kk_grid_1d(1), true, op->counter[0], op->value);
          i++;
@@ -413,6 +732,10 @@ kk_run_stats_ops(struct kk_cmd_buffer *cmd, const struct kk_stats_op *ops,
       }
       i = end;
    }
+
+   mtl_barrier_after_encoder_stages(cs_get_compute(cmd), MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 }
 
 void
@@ -427,20 +750,26 @@ kk_cmd_stats_op(struct kk_cmd_buffer *cmd, const struct kk_stats_op *op)
 static void
 flush_post_render_writes(struct kk_cmd_buffer *cmd)
 {
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    assert(cmd->metal.render == NULL);
 
    uint32_t stats_count = util_dynarray_num_elements(&cmd->post_render_stats,
                                                      struct kk_stats_op);
+   if (!stats_count && !util_dynarray_num_elements(&cmd->post_render_writes,
+                                                   struct libkk_imm_write))
+      return;
+
+   /* Set before the first kernel opens the compute encoder that flushes it. */
+   cmd->barrier.pending.after |=
+      MTL_STAGES_ALL_RENDER_ENCODER & kk_enabled_stages(dev);
+   cmd->barrier.pending.before |= MTL_STAGE_DISPATCH;
+
    if (stats_count) {
       kk_run_stats_ops(cmd, cmd->post_render_stats.data, stats_count);
       util_dynarray_clear(&cmd->post_render_stats);
    }
 
    assert(cmd->metal.render == NULL);
-
-   if (!util_dynarray_num_elements(&cmd->post_render_writes,
-                                   struct libkk_imm_write))
-      return;
 
    util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
       libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
@@ -468,8 +797,6 @@ cs_end(struct kk_cmd_buffer *cmd)
       end_encoder(cmd, cmd->metal.compute);
       cmd->metal.compute = NULL;
    }
-
-   cmd->state.gfx.occlusion.visibility_used = false;
 }
 
 void
@@ -548,11 +875,27 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+   enum mtl_stages after_stages = 0u;
+   enum mtl_stages before_stages = 0u;
+   vk_dependency_info_to_mtl(pDependencyInfo, &after_stages, &before_stages,
+                             dev->vk.enabled_features.conditionalRendering);
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   after_stages &= enabled_stages;
+   before_stages &= enabled_stages;
+
+   after_stages |=
+      kk_cmd_add_chained_barrier_stages(cmd, after_stages, before_stages);
 
    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
     * barrier. To take advantage of this we need to remove the chaining of
     * encoders. */
    if (cmd->metal.render) {
+      after_stages &= MTL_STAGES_ALL_RENDER_ENCODER;
+      before_stages &= MTL_STAGES_ALL_RENDER_ENCODER;
+
       /* Multisample attachments require render pass split always. Then based on
        * the barrier and if we are using depth/stencil or not, we may have to
        * break the render pass. See comment in kk_barrier_requires_encoder_split
@@ -560,18 +903,29 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (cmd->state.gfx.render.samples > 1 ||
           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
          kk_apply_attachment_store_ops(cmd, true);
+         mtl_barrier_after_stages(cmd->metal.render,
+                                  after_stages | MTL_STAGE_FRAGMENT,
+                                  before_stages | MTL_STAGE_FRAGMENT,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
          cs_end(cmd);
          cs_start_render(cmd);
-      } else
-         mtl_barrier_after_encoder_stages(cmd->metal.render, MTL_STAGE_VERTEX,
-                                          MTL_STAGE_FRAGMENT);
-   } else if (cmd->metal.compute) {
-      /* We chain encoders, so an intra-encoder barrier is enough here:
-       * no need to tear down and recreate the encoder.
-       */
-      mtl_barrier_after_encoder_stages(cmd->metal.compute,
-                                       MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
-                                       MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
+      } else {
+         /* Metal doesn't require a barrier for framebuffer fetch.
+          * So if the barrier was just for that, we can drop it.
+          * Metal allows only the pre-raster stages for `afterStages` in
+          * an intra-render-encoder barrier. */
+         after_stages &= MTL_STAGE_VERTEX | MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
+         if (after_stages != 0u) {
+            /* Barriers in Vulkan render passes only support stages related to
+             * render passes. So we can just use the intra-encoder barrier here.
+             */
+            mtl_barrier_after_encoder_stages(
+               cmd->metal.render, after_stages, before_stages,
+               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         }
+      }
+   } else {
+      kk_cmd_barrier(cmd, after_stages, before_stages);
    }
 }
 
@@ -905,8 +1259,6 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
 
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
-   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH);
 
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
    if (unlikely(!data_gpu.gpu))
@@ -926,8 +1278,8 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    else
       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, grid.addr,
                                                      local_size);
-   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 
    /* Rebind the existing root. */
    mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
@@ -991,11 +1343,16 @@ kk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 }
 
 static enum mtl_store_action
-kk_get_attachment_store_op(const struct kk_attachment *attachment,
+kk_get_attachment_store_op(const struct kk_attachment *attachment, bool split,
                            bool force_store,
                            bool rendering_to_whole_framebuffer,
                            VkImageAspectFlags aspect)
 {
+   /* The next render encoder of the pass loads what a split stores, and the
+    * last one resolves. */
+   if (split)
+      return MTL_STORE_ACTION_STORE;
+
    bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
       attachment, rendering_to_whole_framebuffer, aspect);
    force_store |=
@@ -1021,7 +1378,7 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
 }
 
 void
-kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool split)
 {
    if (!cmd->metal.render)
       return;
@@ -1029,7 +1386,7 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    mtl_render_encoder *encoder = cs_get_render(cmd);
 
-   force_store |= render->force_attachment_store;
+   bool force_store = render->force_attachment_store;
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       uint32_t logical_index = cmd->state.gfx.render.color_map[i];
@@ -1037,7 +1394,7 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
       if (render->color_att[i].iview &&
           logical_index != MESA_VK_ATTACHMENT_UNUSED) {
          enum mtl_store_action store_action = kk_get_attachment_store_op(
-            &render->color_att[i], force_store,
+            &render->color_att[i], split, force_store,
             render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_COLOR_BIT);
 
          mtl_render_set_color_store_action(encoder, store_action,
@@ -1048,12 +1405,12 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    enum mtl_store_action stencil_store_action = MTL_STORE_ACTION_UNKNOWN;
    if (render->depth_att.iview) {
       depth_store_action = kk_get_attachment_store_op(
-         &render->depth_att, force_store,
+         &render->depth_att, split, force_store,
          render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_DEPTH_BIT);
    }
    if (render->stencil_att.iview) {
       stencil_store_action = kk_get_attachment_store_op(
-         &render->stencil_att, force_store,
+         &render->stencil_att, split, force_store,
          render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_STENCIL_BIT);
    }
    bool ds_resolve_dont_care =
@@ -1146,21 +1503,32 @@ VKAPI_ATTR void VKAPI_CALL
 kk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
                              const VkMemoryMarkerInfoAMD *pInfo)
 {
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct libkk_imm_write write;
 
-   /* If we are inside a compute encoder, we can directly encode the write but
-    * we need the barrier. If we are mid render, we will queue it for when it is
-    * closed. */
-   if (cmd_buffer->metal.compute) {
-      mtl_barrier_after_encoder_stages(cmd_buffer->metal.compute,
-                                       MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
-                                       MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
-   }
+   /* We accept breaking render passes here because this is a debugging tool.
+    * Batching writes to execute them at the end of the render pass would defeat
+    * the purpose. */
+   struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+
+   enum mtl_stages marker_stages = vk_pipeline_stages_to_mtl_stages(
+      pInfo->stage, true, dev->vk.enabled_features.conditionalRendering);
+   marker_stages |= MTL_STAGE_DISPATCH; // The order between marker writes needs
+                                        // to be preserved
+
+   enum mtl_stages used_stages = mtl_compute_used_stages(enc);
+   if (used_stages & marker_stages)
+      mtl_barrier_after_encoder_stages(
+         enc, marker_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+         MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+   mtl_barrier_after_queue_stages(enc, marker_stages, MTL_STAGE_DISPATCH,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    write.value = pInfo->marker;
    write.address = pInfo->dstRange.address;
-   kk_cmd_write(cmd_buffer, write);
+   kk_cmd_write(cmd, write);
 }
 
 void

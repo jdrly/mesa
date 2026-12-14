@@ -155,6 +155,7 @@ struct isel_context {
 
    /* NIR range analysis. */
    struct hash_table* range_ht;
+   nir_signed_range_state* signed_ht;
    nir_fp_analysis_state fp_class_ht;
 
    Temp arg_temps[AC_MAX_ARGS];
@@ -173,8 +174,6 @@ struct isel_context {
    /* WQM information */
    uint32_t wqm_block_idx;
    uint32_t wqm_instruction_idx;
-
-   BITSET_DECLARE(output_args, AC_MAX_ARGS);
 
    /* Function information */
    ABI callee_abi;

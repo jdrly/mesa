@@ -46,7 +46,6 @@ files_egl = files(
   'main/eglsync.c',
   'main/eglsync.h',
   'main/eglentrypoint.h',
-  'main/egltypedefs.h',
 )
 
 # Remove the argument parsing from gen_egl_dispatch.py when removing this
@@ -168,6 +167,7 @@ else
   deps_for_egl += dep_glvnd
   files_egl += [g_egldispatchstubs]
   files_egl += files('main/eglglvnd.c', 'main/egldispatchstubs.c')
+  link_args_for_egl += ld_args_nodelete
 endif
 
 if with_ld_version_script

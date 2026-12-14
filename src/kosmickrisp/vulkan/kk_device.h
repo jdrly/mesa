@@ -134,6 +134,9 @@ struct kk_device {
 
    bool gpu_capture_active;
 
+   /* Set once the reason of a lost device went to the standard error */
+   uint32_t lost_logged;
+
    struct {
       struct kk_bo *bo;
       struct util_vma_heap heap;
@@ -142,10 +145,18 @@ struct kk_device {
       simple_mtx_t lock;
    } sparse_residency;
 
+   /* Set once a buffer or image with sparse aliasing was created. Accesses
+    * through another alias of the same memory need resource alias visibility
+    * in the barriers within an encoder too. */
+   uint32_t sparse_aliased;
+
    struct {
       struct kk_bo *bo;
       simple_mtx_t lock;
       uint32_t locked;
+      /* Set once a 64-bit storage view of an image without atomic usage
+       * was bound and said so (kk_descriptor_set.c) */
+      uint32_t warned_no_atomic_usage;
    } atomic64;
 };
 
@@ -166,6 +177,8 @@ kk_device_physical(const struct kk_device *dev)
 }
 
 bool kk_device_capture_label(struct kk_device *dev, const char *name);
+VkResult PRINTFLIKE(2, 3)
+   kk_device_set_lost(struct kk_device *dev, const char *format, ...);
 VkResult kk_device_init_meta(struct kk_device *dev);
 void kk_device_finish_meta(struct kk_device *dev);
 VkResult kk_device_init_lib(struct kk_device *dev);
@@ -178,6 +191,8 @@ void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
 void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
                                                 mtl_buffer *buffer);
 void kk_device_make_resources_resident(struct kk_device *dev);
+
+enum mtl_stages kk_enabled_stages(struct kk_device *dev);
 
 /* Required to create a sampler */
 mtl_sampler *kk_sampler_create(struct kk_device *dev,

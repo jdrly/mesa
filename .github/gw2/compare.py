@@ -483,7 +483,7 @@ def selftest(engine, engine_json):
         d[refs["offset"] + i * 8:refs["offset"] + i * 8 + 8] = first
         # (the import made a debugger-only symbol, which neither list reads)
         d[entry(imp) + 4] = 0x20
-    out = run("the fix's file", patched_copy(fixed), False, "none of the 296 entries")
+    out = run("the fix's file", patched_copy(fixed), False, f"none of the {refs['size'] // 8} entries")
     status.append("mine has none, the engine's `objc_opt_respondsToSelector`" in out)
     # the fix's import still there, but looked up in whatever the process has loaded: a difference
     run("the fix's import bound flat", patched_copy(lambda d: struct.pack_into("<H", d, entry(imp) + 6, 0xff00)),

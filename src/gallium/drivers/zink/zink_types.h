@@ -681,6 +681,7 @@ struct zink_batch_state {
 
    struct set active_queries; /* zink_query objects which were active at some point in this batch */
    struct util_dynarray dead_querypools;
+   struct util_dynarray freed_queries; /* query ids freed in this batch: zink_batch_recycle_queries */
 
    struct util_dynarray freed_sparse_backing_bos;
 
@@ -2174,6 +2175,8 @@ struct zink_context {
     * the next draw or dispatch ends and begins every query (zink_query_apply_changes)
     */
    bool queries_changed;
+   /* the last vkCreateQueryPool failed, which is logged once until one works */
+   bool query_pool_failed;
    bool disable_fs;
    bool disable_color_writes;
    bool was_line_loop;

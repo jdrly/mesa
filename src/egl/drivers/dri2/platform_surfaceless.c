@@ -142,9 +142,9 @@ surfaceless_metal_layer_release(void *layer)
 }
 #endif
 
-static _EGLSurface *
-dri2_surfaceless_create_surface(_EGLDisplay *disp, EGLint type,
-                                _EGLConfig *conf, void *native_window,
+static struct _egl_surface *
+dri2_surfaceless_create_surface(struct _egl_display *disp, EGLint type,
+                                struct _egl_config *conf, void *native_window,
                                 const EGLint *attrib_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
@@ -202,7 +202,7 @@ cleanup_surface:
 }
 
 static EGLBoolean
-surfaceless_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+surfaceless_destroy_surface(struct _egl_display *disp, struct _egl_surface *surf)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
@@ -220,8 +220,8 @@ surfaceless_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
    return EGL_TRUE;
 }
 
-static _EGLSurface *
-dri2_surfaceless_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
+static struct _egl_surface *
+dri2_surfaceless_create_pbuffer_surface(struct _egl_display *disp, struct _egl_config *conf,
                                         const EGLint *attrib_list)
 {
    return dri2_surfaceless_create_surface(disp, EGL_PBUFFER_BIT, conf, NULL,
@@ -236,8 +236,8 @@ static const struct dri2_egl_display_vtbl dri2_surfaceless_display_vtbl = {
 
 #ifdef VK_USE_PLATFORM_METAL_EXT
 static EGLBoolean
-surfaceless_kopper_swap_interval(_EGLDisplay *disp, _EGLSurface *surf,
-                                 EGLint interval)
+surfaceless_kopper_swap_interval(struct _egl_display *disp,
+                                 struct _egl_surface *surf, EGLint interval)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
@@ -246,13 +246,14 @@ surfaceless_kopper_swap_interval(_EGLDisplay *disp, _EGLSurface *surf,
    return EGL_TRUE;
 }
 
-static _EGLSurface *
-dri2_surfaceless_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+static struct _egl_surface *
+dri2_surfaceless_create_window_surface(struct _egl_display *disp,
+                                       struct _egl_config *conf,
                                        void *native_window,
                                        const EGLint *attrib_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   _EGLSurface *surf;
+   struct _egl_surface *surf;
 
    if (!native_window) {
       _eglError(EGL_BAD_NATIVE_WINDOW, "eglCreateWindowSurface");
@@ -270,8 +271,9 @@ dri2_surfaceless_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
 }
 
 static EGLBoolean
-surfaceless_kopper_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
-                                const EGLint *rects, EGLint n_rects)
+surfaceless_kopper_swap_buffers(struct _egl_display *disp,
+                                struct _egl_surface *draw, const EGLint *rects,
+                                EGLint n_rects)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(draw);
 
@@ -287,7 +289,8 @@ surfaceless_kopper_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
 }
 
 static EGLint
-surfaceless_kopper_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surf)
+surfaceless_kopper_query_buffer_age(struct _egl_display *disp,
+                                    struct _egl_surface *surf)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
@@ -356,7 +359,7 @@ surfaceless_flush_front_buffer(struct dri_drawable *driDrawable, void *loaderPri
 static unsigned
 surfaceless_get_capability(void *loaderPrivate, enum dri_loader_cap cap)
 {
-   /* Note: loaderPrivate is _EGLDisplay* */
+   /* Note: loaderPrivate is struct _egl_display* */
    switch (cap) {
    case DRI_LOADER_CAP_FP16:
       return 1;
@@ -394,11 +397,11 @@ static const struct dri_loader_funcs kopper_loader_funcs = {
 };
 
 static bool
-surfaceless_probe_device(_EGLDisplay *disp, bool swrast, bool zink)
+surfaceless_probe_device(struct _egl_display *disp, bool swrast, bool zink)
 {
    const unsigned node_type = swrast ? DRM_NODE_PRIMARY : DRM_NODE_RENDER;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   _EGLDevice *dev_list = _eglGlobal.DeviceList;
+   struct _egl_device *dev_list = _eglGlobal.DeviceList;
    drmDevicePtr device;
 
    while (dev_list) {
@@ -513,7 +516,7 @@ surfaceless_probe_device(_EGLDisplay *disp, bool swrast, bool zink)
 }
 
 static bool
-surfaceless_probe_device_sw(_EGLDisplay *disp)
+surfaceless_probe_device_sw(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    struct _egl_device *device = _eglFindDevice(dri2_dpy->fd_render_gpu, true);
@@ -551,7 +554,7 @@ surfaceless_probe_device_sw(_EGLDisplay *disp)
 }
 
 EGLBoolean
-dri2_initialize_surfaceless(_EGLDisplay *disp)
+dri2_initialize_surfaceless(struct _egl_display *disp)
 {
    const char *err;
    bool driver_loaded = false;

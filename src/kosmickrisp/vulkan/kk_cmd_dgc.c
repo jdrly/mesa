@@ -9,6 +9,8 @@
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
 
+#include "kosmickrisp/bridge/mtl_encoder.h"
+
 #include "libkk.h"
 
 #include "util/macros.h"
@@ -224,7 +226,25 @@ kk_dgc_process(struct kk_cmd_buffer *cmd,
    if (unlikely(!gpu.gpu))
       return;
 
+   /* The kernel overwrites the preprocess buffer, which the commands of an
+    * earlier execution may still read: their roots reach every shader stage,
+    * not only the indirect stage an application's barrier names. */
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   enum mtl_stages readers =
+      MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH;
+   mtl_barrier_after_queue_stages(enc, readers, MTL_STAGE_DISPATCH,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (mtl_compute_used_stages(enc) & MTL_STAGE_DISPATCH)
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
    libkk_dgc_process(cmd, kk_grid_1d(params->max_seq), true, gpu.gpu);
+
+   /* Make the roots and the commands visible to the unroll kernel, emulated
+    * stages and dispatches that follow in this encoder. */
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

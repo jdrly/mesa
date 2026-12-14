@@ -1995,6 +1995,13 @@ emit_alu(struct ntv_context *ctx, nir_alu_instr *alu)
       atype = nir_type_float; \
       break;
 
+#define BUILTIN_UNOPU(nir_op, spirv_op) \
+   case nir_op: \
+      assert(nir_op_infos[alu->op].num_inputs == 1); \
+      result = emit_builtin_unop(ctx, spirv_op, get_def_type(ctx, &alu->def, nir_type_uint), src[0]); \
+      atype = nir_type_uint; \
+      break;
+
    BUILTIN_UNOP(nir_op_iabs, GLSLstd450SAbs)
    BUILTIN_UNOP(nir_op_fabs, GLSLstd450FAbs)
    BUILTIN_UNOP(nir_op_fsqrt, GLSLstd450Sqrt)
@@ -2014,13 +2021,18 @@ emit_alu(struct ntv_context *ctx, nir_alu_instr *alu)
    BUILTIN_UNOP(nir_op_find_lsb, GLSLstd450FindILsb)
    BUILTIN_UNOP(nir_op_ifind_msb, GLSLstd450FindSMsb)
 
-   case nir_op_pack_half_2x16:
-      assert(nir_op_infos[alu->op].num_inputs == 1);
-      result = emit_builtin_unop(ctx, GLSLstd450PackHalf2x16, get_def_type(ctx, &alu->def, nir_type_uint), src[0]);
-      break;
-
+   BUILTIN_UNOPU(nir_op_pack_half_2x16, GLSLstd450PackHalf2x16)
+   BUILTIN_UNOPU(nir_op_pack_snorm_2x16, GLSLstd450PackSnorm2x16)
+   BUILTIN_UNOPU(nir_op_pack_unorm_2x16, GLSLstd450PackUnorm2x16)
+   BUILTIN_UNOPU(nir_op_pack_snorm_4x8, GLSLstd450PackSnorm4x8)
+   BUILTIN_UNOPU(nir_op_pack_unorm_4x8, GLSLstd450PackUnorm4x8)
+   BUILTIN_UNOPF(nir_op_unpack_snorm_2x16, GLSLstd450UnpackSnorm2x16)
+   BUILTIN_UNOPF(nir_op_unpack_unorm_2x16, GLSLstd450UnpackUnorm2x16)
+   BUILTIN_UNOPF(nir_op_unpack_snorm_4x8, GLSLstd450UnpackSnorm4x8)
+   BUILTIN_UNOPF(nir_op_unpack_unorm_4x8, GLSLstd450UnpackUnorm4x8)
    BUILTIN_UNOPF(nir_op_unpack_half_2x16, GLSLstd450UnpackHalf2x16)
 #undef BUILTIN_UNOP
+#undef BUILTIN_UNOPU
 #undef BUILTIN_UNOPF
 
    case nir_op_frcp:
@@ -5039,9 +5051,6 @@ static SpvExecutionMode
 get_depth_layout_mode(enum gl_frag_depth_layout depth_layout)
 {
    switch (depth_layout) {
-   case FRAG_DEPTH_LAYOUT_NONE:
-   case FRAG_DEPTH_LAYOUT_ANY:
-      return SpvExecutionModeDepthReplacing;
    case FRAG_DEPTH_LAYOUT_GREATER:
       return SpvExecutionModeDepthGreater;
    case FRAG_DEPTH_LAYOUT_LESS:
@@ -5412,9 +5421,17 @@ nir_to_spirv(struct nir_shader *s, const struct ntv_info *sinfo)
    case MESA_SHADER_FRAGMENT:
       spirv_builder_emit_exec_mode(&ctx.builder, entry_point,
                                    SpvExecutionModeOriginUpperLeft);
-      if (s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
+      if (s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) {
+         /* every write of FragDepth needs DepthReplacing (VUID-FragDepth-FragDepth-04216),
+          * a conservative layout is declared next to it
+          */
          spirv_builder_emit_exec_mode(&ctx.builder, entry_point,
-                                      get_depth_layout_mode(s->info.fs.depth_layout));
+                                      SpvExecutionModeDepthReplacing);
+         if (s->info.fs.depth_layout != FRAG_DEPTH_LAYOUT_NONE &&
+             s->info.fs.depth_layout != FRAG_DEPTH_LAYOUT_ANY)
+            spirv_builder_emit_exec_mode(&ctx.builder, entry_point,
+                                         get_depth_layout_mode(s->info.fs.depth_layout));
+      }
       if (s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL))
          spirv_builder_emit_exec_mode(&ctx.builder, entry_point,
                                       SpvExecutionModeStencilRefReplacingEXT);

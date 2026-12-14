@@ -6,37 +6,12 @@
 
 #include "mtl_encoder.h"
 
-#include <stdatomic.h>
-
 #include <Metal/MTL4CommandBuffer.h>
 #include <Metal/MTL4ComputeCommandEncoder.h>
 #include <Metal/MTL4Counters.h>
 #include <Metal/MTL4RenderCommandEncoder.h>
 #include <Metal/MTLIndirectCommandBuffer.h>
 #include <Metal/MTLRenderPass.h>
-
-/* Device visibility does not make the aliases of memory that sparse
- * resources bind more than once consistent, so once the process has created
- * such a resource every barrier uses ResourceAlias. The flag is never
- * cleared. A barrier takes its visibility when it is encoded, so a command
- * buffer recorded before the first such resource was created keeps Device
- * barriers when it is submitted later. */
-static atomic_bool resource_alias_visibility;
-
-void
-mtl_barriers_use_resource_alias(void)
-{
-   atomic_store_explicit(&resource_alias_visibility, true,
-                         memory_order_relaxed);
-}
-
-static MTL4VisibilityOptions
-barrier_visibility(enum mtl_visibility_options visibility)
-{
-   if (atomic_load_explicit(&resource_alias_visibility, memory_order_relaxed))
-      return MTL4VisibilityOptionResourceAlias;
-   return (MTL4VisibilityOptions)visibility;
-}
 
 /* Common encoder utils */
 void
@@ -55,19 +30,22 @@ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
 {
    @autoreleasepool {
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      /* TODO_KOSMICKRISP Expose visibility option since resource alias should only be required
+       * if occlusion queries are used */
       [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
-           visibilityOptions:barrier_visibility(visibility)];
+           visibilityOptions:(MTL4VisibilityOptions)visibility];
    }
 }
 
 void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
-                                 enum mtl_stages before_queue_stages)
+                                 enum mtl_stages before_stages,
+                                 enum mtl_visibility_options visibility)
 {
    @autoreleasepool {
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
-      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
-           visibilityOptions:barrier_visibility(MTL_VISIBILITY_OPTION_DEVICE)];
+      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_stages
+           visibilityOptions:(MTL4VisibilityOptions)visibility];
    }
 }
 
@@ -81,7 +59,7 @@ mtl_barrier_after_queue_stages(void *encoder,
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
       [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
                       beforeStages:(MTLStages)before_stages
-                 visibilityOptions:barrier_visibility(visibility)];
+                 visibilityOptions:(MTL4VisibilityOptions)visibility];
    }
 }
 
@@ -262,6 +240,16 @@ mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
 }
 
 void
+mtl_set_threadgroup_memory_length(mtl_compute_encoder *encoder, uint32_t length,
+                                  uint32_t index)
+{
+   @autoreleasepool {
+      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      [enc setThreadgroupMemoryLength:length atIndex:index];
+   }
+}
+
+void
 mtl_dispatch_threads(mtl_compute_encoder *encoder,
                      struct mtl_size grid_size, struct mtl_size local_size)
 {
@@ -297,6 +285,15 @@ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
    @autoreleasepool {
       id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
       [enc dispatchThreadsWithIndirectBuffer:addr];
+   }
+}
+
+enum mtl_stages
+mtl_compute_used_stages(mtl_compute_encoder *encoder)
+{
+   @autoreleasepool {
+      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      return [enc stages];
    }
 }
 
@@ -566,12 +563,12 @@ mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
        * Apple M5 Max with macOS 27.2.1: at relaxed granularity, of the writes
        * encoded after the first dispatch of a compute encoder the first 4 are
        * performed, with one value, and a later one leaves its entry as it
-       * was. At precise granularity a write directly after a dispatch is
-       * performed and samples when that dispatch has finished; a write with
-       * no dispatch since the previous write, or in an encoder without a
-       * dispatch, is not performed. So the caller encodes a dispatch before
-       * each write. */
-      [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+       * was, so the caller encodes a dispatch before each write and ends the
+       * encoder after it. Precise granularity performs every write, but a
+       * barrier that makes the encoder wait for a render encoder before it
+       * does not delay the sample: a timestamp after a render pass read a
+       * time before that render pass had run. */
+      [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
                                 intoHeap:h
                                  atIndex:index];
    }

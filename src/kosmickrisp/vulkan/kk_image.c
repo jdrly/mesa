@@ -86,6 +86,11 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
    if (va_format == NULL)
       return 0;
 
+   /* Some formats require a minimum GPU family, or may be texel buffer only */
+   if (pdev->info.gpu_apple_family < va_format->gpu_family ||
+       va_format->image_feats == 0)
+      return 0;
+
    const bool is_int64 =
       p_format == PIPE_FORMAT_R64_UINT || p_format == PIPE_FORMAT_R64_SINT;
 
@@ -850,10 +855,9 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return result;
    }
 
-   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)
-      mtl_barriers_use_resource_alias();
-
    if (image->sparse) {
+      if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)
+         p_atomic_set(&dev->sparse_aliased, 1u);
       kk_device_add_buffer_to_residency_set(dev, image->planes[0].mtl_handle);
       if (image->planes[0].mtl_handle_residency)
          kk_device_add_buffer_to_residency_set(

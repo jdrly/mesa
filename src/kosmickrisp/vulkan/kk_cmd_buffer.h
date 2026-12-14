@@ -193,8 +193,6 @@ struct kk_graphics_state {
        * There can only be one active at a time (hardware constraint).
        */
       uint16_t index;
-
-      bool visibility_used;
    } occlusion;
 
    /* Index buffer */
@@ -295,11 +293,20 @@ struct kk_uploader {
 };
 
 /* A pending resolve of one timestamp counter-heap entry into a query pool BO.
- * Recorded by vkCmdWriteTimestamp2 and flushed on the GPU timeline at cs_end. */
+ * Recorded by vkCmdWriteTimestamp2 and flushed, merged, when the command buffer
+ * ends or before a query reset or copy. */
 struct kk_ts_resolve {
    mtl_counter_heap *heap;
    uint32_t index;
    uint64_t dst_addr;
+};
+
+/* `count` consecutive reports from dst_addr on that take the value of the
+ * report at src_addr once the resolves are done (kk_cmd_flush_ts_resolves). */
+struct kk_ts_fill {
+   uint64_t src_addr;
+   uint64_t dst_addr;
+   uint32_t count;
 };
 
 struct kk_ts_stage_entry {
@@ -317,11 +324,29 @@ struct kk_cmd_buffer {
       mtl_render_encoder *render;
       mtl_compute_encoder *compute;
    } metal;
-   /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+   /* Pending timestamp resolves (struct kk_ts_resolve) and fills (struct
+    * kk_ts_fill). */
    struct util_dynarray ts_resolves;
+   struct util_dynarray ts_fills;
+   /* The open encoder wrote a timestamp, so it ends with a barrier to the
+    * resolves (end_encoder). */
+   bool ts_written;
    /* Timestamps already sampled by the current render encoder. (struct
     * kk_ts_stage_entry). */
    struct util_dynarray ts_stage_map;
+   /* The sample of the last timestamp at NONE or TOP_OF_PIPE that a compute
+    * encoder wrote, until the next encoder starts; heap is NULL otherwise.
+    * Timestamps at those stages until then share it (kk_CmdWriteTimestamp2):
+    * `count` of them have consecutive reports from first_addr on while
+    * `consecutive` holds, and the others resolve the sample themselves.
+    */
+   struct {
+      mtl_counter_heap *heap;
+      uint32_t index;
+      uint64_t first_addr;
+      uint32_t count;
+      bool consecutive;
+   } ts_shared;
    /* The device's timestamp counter-heap entries this command buffer samples
     * into (uint32_t), held until it is reset or destroyed, when it can no
     * longer be pending. */
@@ -362,6 +387,15 @@ struct kk_cmd_buffer {
    /* Metal command buffers are single-shot: a resubmission must re-record
     * by replaying the enqueued commands (see rerecord_cmd_buffer). */
    bool submitted;
+
+   struct {
+      struct {
+         enum mtl_stages before;
+         enum mtl_stages after;
+      } pending;
+      enum mtl_stages needs_consumer_barrier[10];
+      enum mtl_stages chained_stages[10];
+   } barrier;
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -398,19 +432,62 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 void cs_start_render(struct kk_cmd_buffer *cmd);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
+bool kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
-
-/* The visibility of a barrier between the current encoder and the next ones */
-static inline enum mtl_visibility_options
-kk_queue_barrier_visibility(const struct kk_cmd_buffer *cmd)
-{
-   return cmd->state.gfx.occlusion.visibility_used
-             ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
-             : MTL_VISIBILITY_OPTION_DEVICE;
-}
 
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
+
+/**
+ * Emits a simple pipeline barrier with Metal stage flags
+ * It takes care of Metal barrier types and works both with or without an active
+ * compute encoder. It must not be called with an active render encoder (inside
+ * a render pass). It also does not follow the rules for Vulkan execution
+ * dependency chains.
+ */
+void kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+                    enum mtl_stages before_stages);
+
+/**
+ * Turns a single MTLStage into an index.
+ */
+static inline uint
+mtl_stage_to_index(enum mtl_stages stage)
+{
+   assert(__builtin_popcount(stage) == 1u);
+   uint index = ffs(stage) - 1u;
+   /* The MTLStage bit mask has a large gap. MTL_STAGE_RESOURCE_STATE is bit 27
+    * and there are no entries for bits 5-26. So subtract those 21 bits. */
+   if (index >= 26u)
+      index -= 21;
+   return index;
+}
+
+/**
+ * There has been work for the given Metal stage.
+ * Clear the mask of stages we'd otherwise have to wait for in the next barrier.
+ */
+static inline void
+kk_cmd_barrier_chain_clear_stage(struct kk_cmd_buffer *cmd,
+                                 enum mtl_stages stage)
+{
+   /* We have seen work for the given stage.
+    * Clear the mask of stages which we'd have to wait for otherwise. */
+   uint index = mtl_stage_to_index(stage);
+   cmd->barrier.chained_stages[index] = 0u;
+}
+
+/**
+ * Add `after_stages` to the mask of stages a future barrier, that waits for
+ * `before_stages` will also need to wait for.
+ * Also returns the mask of additional stages the current barrier
+ * (`after_stages` -> `before_stages`) also needs to wait for.
+ */
+enum mtl_stages
+kk_cmd_add_chained_barrier_stages(struct kk_cmd_buffer *cmd,
+                                  enum mtl_stages after_stages,
+                                  enum mtl_stages before_stages);
 
 static void
 kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
@@ -450,7 +527,9 @@ uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 void kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
                                           struct kk_descriptor_state *desc);
 
-void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
+/* split: the render encoder ends before the end of the pass, so every
+ * attachment is stored and none resolved. */
+void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool split);
 
 bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
                                          bool rendering_to_whole_framebuffer,

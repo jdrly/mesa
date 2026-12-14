@@ -31,7 +31,7 @@ struct ir3 * ir3_parse(struct ir3_shader_variant *v,
 
 %{
 #define YYDEBUG 0
-#include "ir3/ir3_parser_support.c"
+#include "ir3/ir3_parser_support.h"
 %}
 
 %union {
@@ -84,6 +84,7 @@ static void print_token(FILE *file, int type, YYSTYPE value)
 %token <tok> T_A_LOCALMEM
 %token <tok> T_A_CONSTLEN
 %token <tok> T_A_EARLYPREAMBLE
+%token <tok> T_A_WAVESIZE
 %token <tok> T_A_FULLNOPSTART
 %token <tok> T_A_FULLNOPEND
 %token <tok> T_A_FULLSYNCSTART
@@ -511,6 +512,7 @@ header:            localsize_header
 |                  localmem_header
 |                  earlypreamble_header
 |                  constlen_header
+|                  wavesize_header
 
 const_val:         T_FLOAT   { $$ = fui($1); }
 |                  T_INT     { $$ = $1;      }
@@ -591,6 +593,17 @@ localmem_header: T_A_LOCALMEM const_val { variant->shared_size = $2; }
 earlypreamble_header: T_A_EARLYPREAMBLE { variant->early_preamble = 1; }
 
 constlen_header: T_A_CONSTLEN const_val { variant->constlen = $2; }
+
+wavesize_header: T_A_WAVESIZE T_IDENTIFIER {
+                       if (!strcmp($2, "single"))
+                          variant->shader_options.real_wavesize = IR3_SINGLE_ONLY;
+                       else if (!strcmp($2, "double"))
+                          variant->shader_options.real_wavesize = IR3_DOUBLE_ONLY;
+                       else {
+                          yyerror("@wavesize must be single or double");
+                          YYERROR;
+                       }
+}
 
 /* Stubs for now */
 in_header:         T_A_IN '(' T_REGISTER ')' T_IDENTIFIER '(' T_IDENTIFIER '=' integer ')' { }
@@ -1173,6 +1186,12 @@ cat6_bindless_ldc: cat6_bindless_ldc_opc '.' cat6_bindless_ldc_middle ',' cat6_r
                       instr->cat6.type = TYPE_U32;
                       /* TODO cleanup ir3 src order: */
                       swap(instr->srcs[0], instr->srcs[1]);
+                   }
+                   /* a4xx, with the UBO address in a register: */
+|                  cat6_bindless_ldc_opc '.' cat6_bindless_ldc_middle ',' 'g' '[' src ']' ',' cat6_reg_or_immed ',' cat6_reg_or_immed {
+                      instr->cat6.type = TYPE_U32;
+                      /* srcs are (UBO, offset, address), as in ir3-cat6.xml: */
+                      swap(instr->srcs[0], instr->srcs[2]);
                    }
 
 const_dst:        integer { new_src(0, IR3_REG_IMMED)->iim_val = $1; }

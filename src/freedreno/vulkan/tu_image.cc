@@ -418,10 +418,12 @@ ubwc_possible(struct tu_device *device,
        (stencil_usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return false;
 
-   if (!info->props.has_z24uint_s8uint &&
+   if ((!info->props.has_z24uint_s8uint || info->props.broken_msaa_z24s8_ubwc_quirk) &&
        (format == VK_FORMAT_D24_UNORM_S8_UINT ||
         format == VK_FORMAT_X8_D24_UNORM_PACK32) &&
-       samples > VK_SAMPLE_COUNT_1_BIT) {
+       (samples > VK_SAMPLE_COUNT_1_BIT ||
+        (info->props.broken_msaa_z24s8_ubwc_quirk &&
+         (flags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)))) {
       return false;
    }
 
@@ -829,7 +831,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
    image->max_tile_h_constraint_fdm = ~0;
 
    const struct util_format_description *desc = util_format_description(image->layout[0].format);
-   if (util_format_has_depth(desc) && device->use_lrz) {
+
+   /* Disable LRZ for images with externally-provided plane layouts (AHB,
+    * explicit DMA-BUF imports). The external allocator doesn't reserve space
+    * for LRZ, so appending it would overflow past the allocation.
+    */
+   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts) {
       /* If FDM offset is enabled, then the LRZ image will be shifted over. We
        * have to overallocate it, but we have no idea how large the tiles it's
        * used with will be. Try to calculate a maximum size of tile that would

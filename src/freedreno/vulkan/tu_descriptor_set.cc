@@ -41,6 +41,38 @@ pool_base(struct tu_descriptor_pool *pool)
    return pool->host_bo ?: static_cast<uint8_t *>(pool->bo->map);
 }
 
+/* util_vma_heap uses 0 for a failed allocation, so heap offsets start at TU_POOL_HEAP_START instead of 0.
+ * TU_POOL_HEAP_START is intentionally huge, to quickly detect any leaks of it, and it is a multiple of
+ * TU_DESCRIPTOR_SET_ALIGNMENT, so an aligned heap offset is an aligned BO offset.
+ */
+#define TU_POOL_HEAP_START 0xc0ffee0000000000ull
+
+static void
+tu_descriptor_pool_heap_init(struct tu_descriptor_pool *pool, uint64_t size)
+{
+   util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_START, size);
+   pool->bo_heap.alloc_high = false;
+}
+
+static VkResult
+tu_descriptor_pool_heap_alloc(struct tu_descriptor_pool *pool, uint32_t size, uint32_t *offset)
+{
+   uint64_t addr = util_vma_heap_alloc(&pool->bo_heap, size, TU_DESCRIPTOR_SET_ALIGNMENT);
+   if (!addr) {
+      return pool->bo_heap.free_size >= size ? VK_ERROR_FRAGMENTED_POOL : VK_ERROR_OUT_OF_POOL_MEMORY;
+   }
+
+   assert(addr >= TU_POOL_HEAP_START && addr + size <= TU_POOL_HEAP_START + pool->size);
+   *offset = addr - TU_POOL_HEAP_START;
+   return VK_SUCCESS;
+}
+
+static void
+tu_descriptor_pool_heap_free(struct tu_descriptor_pool *pool, uint32_t offset, uint32_t size)
+{
+   util_vma_heap_free(&pool->bo_heap, TU_POOL_HEAP_START + offset, size);
+}
+
 static uint32_t
 descriptor_size(struct tu_device *dev,
                 const VkDescriptorSetLayoutBinding *binding,
@@ -652,19 +684,12 @@ tu_descriptor_set_create(struct tu_device *device,
       uint64_t current_offset = pool->current_offset;
 
       if (!pool->host_memory_base) {
-         uint64_t pool_vma_offset =
-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
-         if (!pool_vma_offset) {
+         VkResult result = tu_descriptor_pool_heap_alloc(pool, set->size, &set->offset);
+         if (result != VK_SUCCESS) {
             vk_object_free(&device->vk, NULL, set);
-            if (pool->bo_heap.free_size >= set->size)
-               return VK_ERROR_FRAGMENTED_POOL;
-            else
-               return VK_ERROR_OUT_OF_POOL_MEMORY;
+            return result;
          }
 
-         assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
-         set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
          current_offset = set->offset;
       } else {
          if (current_offset + set->size > pool->size)
@@ -673,6 +698,7 @@ tu_descriptor_set_create(struct tu_device *device,
          pool->current_offset += set->size;
       }
 
+      assert(current_offset % TU_DESCRIPTOR_SET_ALIGNMENT == 0);
       set->mapped_ptr = reinterpret_cast<uint32_t*>(pool_base(pool) + current_offset);
       set->va = pool->host_bo ? 0 : pool->bo->iova + current_offset;
    }
@@ -712,11 +738,8 @@ tu_descriptor_set_destroy(struct tu_device *device,
 {
    assert(!pool->host_memory_base);
 
-   if (set->size) {
-      util_vma_heap_free(&pool->bo_heap,
-                         static_cast<uint64_t>(set->offset) + TU_POOL_HEAP_OFFSET,
-                         set->size);
-   }
+   if (set->size)
+      tu_descriptor_pool_heap_free(pool, set->offset, set->size);
 
    pool->entry_count--;
    vk_object_free(&device->vk, NULL, set);
@@ -803,11 +826,8 @@ tu_CreateDescriptorPool(VkDevice _device,
       pool->host_memory_ptr = pool->host_memory_base;
       pool->host_memory_end = reinterpret_cast<uint8_t*>(pool) + size;
    } else {
-      if (bo_size) {
-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
-                            bo_size + TU_POOL_HEAP_OFFSET);
-         pool->bo_heap.alloc_high = false;
-      }
+      if (bo_size)
+         tu_descriptor_pool_heap_init(pool, bo_size);
    }
 
    if (bo_size) {
@@ -901,8 +921,7 @@ tu_ResetDescriptorPool(VkDevice _device,
 
    if (!pool->host_memory_base && pool->size) {
       util_vma_heap_finish(&pool->bo_heap);
-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
-                         pool->size + TU_POOL_HEAP_OFFSET);
+      tu_descriptor_pool_heap_init(pool, pool->size);
    }
 
    pool->entry_count = 0;
@@ -1039,8 +1058,8 @@ write_emulated_texel_buffer_descriptor_common(uint32_t *dst,
    uint64_t encoded = MIN2(elements, TU_D3D12_MAX_TEXEL_BUFFER_ELEMENTS);
    encoded |= uint64_t(offset_texels & (aligment - 1)) << 30llu;
    encoded <<= 6;
-   dst[7] = A6XX_TEX_MEMOBJ_7_FLAG_LO(encoded & 0x7FFFFFF);
-   dst[8] = A6XX_TEX_MEMOBJ_8_FLAG_HI(encoded >> 26);
+   dst[FDL6_EMULATED_BUFFER_SIZE_DWORD] = A6XX_TEX_MEMOBJ_7_FLAG_LO(encoded & 0x7FFFFFF);
+   dst[FDL6_EMULATED_BUFFER_SIZE_DWORD + 1] = A6XX_TEX_MEMOBJ_8_FLAG_HI(encoded >> 26);
 
    tu_desc_set_swiz<CHIP>(dst, tu_swiz(X, Y, Z, W));
 }
@@ -1424,7 +1443,8 @@ tu_update_descriptor_sets(const struct tu_device *device,
          uint32_t dst_offset = writeset->dstArrayElement;
          do {
             uint8_t *dst = reinterpret_cast<uint8_t *>(ptr) + dst_offset;
-            uint32_t binding_size = binding_layout->size - dst_offset;
+            bool is_reserved = binding_layout->array_size == 0;
+            uint32_t binding_size = is_reserved ? 0 : (binding_layout->size - dst_offset);
             uint32_t to_write = MIN2(remaining, binding_size);
             memcpy(dst, src, to_write);
 
@@ -1533,10 +1553,12 @@ tu_update_descriptor_sets(const struct tu_device *device,
          uint32_t dst_start = copyset->dstArrayElement;
          uint8_t *src = reinterpret_cast<uint8_t *>(src_ptr) + src_start;
          uint8_t *dst = reinterpret_cast<uint8_t *>(dst_ptr) + dst_start;
+         bool src_is_reserved = src_binding_layout->array_size == 0;
+         bool dst_is_reserved = dst_binding_layout->array_size == 0;
          uint32_t src_remaining =
-            src_binding_layout->size - src_start;
+            src_is_reserved ? 0 : (src_binding_layout->size - src_start);
          uint32_t dst_remaining =
-            dst_binding_layout->size - dst_start;
+            dst_is_reserved ? 0 : (dst_binding_layout->size - dst_start);
          do {
             uint32_t to_write = MIN3(remaining, src_remaining, dst_remaining);
             memcpy(dst, src, to_write);
@@ -1553,14 +1575,16 @@ tu_update_descriptor_sets(const struct tu_device *device,
                src_binding_layout++;
                src_ptr = src_set->mapped_ptr + src_binding_layout->offset / 4;
                src = reinterpret_cast<uint8_t *>(src_ptr);
-               src_remaining = src_binding_layout->size;
+               src_is_reserved = src_binding_layout->array_size == 0;
+               src_remaining = src_is_reserved ? 0 : src_binding_layout->size;
             }
 
             if (dst_remaining == 0) {
                dst_binding_layout++;
                dst_ptr = dst_set->mapped_ptr + dst_binding_layout->offset / 4;
                dst = reinterpret_cast<uint8_t *>(dst_ptr);
-               dst_remaining = dst_binding_layout->size;
+               dst_is_reserved = dst_binding_layout->array_size == 0;
+               dst_remaining = dst_is_reserved ? 0 : dst_binding_layout->size;
             }
          } while (remaining > 0);
 
@@ -1649,7 +1673,8 @@ tu_CreateDescriptorUpdateTemplate(
       uint32_t remaining = entry->descriptorCount;
       uint32_t dst_start = entry->dstArrayElement;
       do {
-         uint32_t size = binding_layout->size;
+         bool is_reserved = binding_layout->array_size == 0;
+         uint32_t size = is_reserved ? 0 : binding_layout->size;
          uint32_t count = MIN2(remaining, size - dst_start);
          remaining -= count;
          binding_layout++;
@@ -1705,7 +1730,8 @@ tu_CreateDescriptorUpdateTemplate(
          do {
             dst_offset =
                binding_layout->offset + dst_start;
-            uint32_t size = binding_layout->size;
+            bool is_reserved = binding_layout->array_size == 0;
+            uint32_t size = is_reserved ? 0 : binding_layout->size;
             uint32_t count = MIN2(remaining, size - dst_start);
             templ->entry[j++] = (struct tu_descriptor_update_template_entry) {
                .descriptor_type = entry->descriptorType,

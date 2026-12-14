@@ -20,13 +20,20 @@
 #include "kk_query_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 struct kk_query_report {
    uint64_t value;
 };
 
+/* Timestamp resolves are merged on the assumption that reports are one
+ * uint64_t each, back to back. */
+static_assert(sizeof(struct kk_query_report) == sizeof(uint64_t),
+              "query reports must be 64-bit");
+
 /* Timestamps are sampled into entries of Metal counter heaps and resolved
- * into the pool BO by the same Metal command buffer (end_encoder), so an entry
+ * into the pool BO by the same Metal command buffer
+ * (kk_cmd_flush_ts_resolves), so an entry
  * is only in use while a command buffer that samples into it can still
  * execute; the results are read from the BO. Metal gives a process at most
  * KK_TS_MAX_HEAPS counter heaps, so the heaps belong to the device rather
@@ -149,9 +156,16 @@ kk_timestamp_entries_release(struct kk_device *dev,
    if (count == 0)
       return;
 
+   /* The free list hands out entries from its end. Returning them last taken
+    * first lets the next command buffer take them in the order this one
+    * did, so that consecutive queries get ascending entries after a reset
+    * too, as on a fresh device. */
+   const uint32_t *taken = entries->data;
    simple_mtx_lock(&dev->timestamps.lock);
-   util_dynarray_append_array(&dev->timestamps.free, uint32_t, entries->data,
-                              count);
+   uint32_t *free_end =
+      util_dynarray_grow(&dev->timestamps.free, uint32_t, count);
+   for (uint32_t i = 0; i < count; i++)
+      free_end[i] = taken[count - 1 - i];
    simple_mtx_unlock(&dev->timestamps.lock);
    util_dynarray_clear(entries);
 }
@@ -392,9 +406,6 @@ emit_zero_queries(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool,
    struct kk_bo *results_bo =
       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
 
-   if (kk_pool_is_oq(pool))
-      cmd->state.gfx.occlusion.visibility_used = true;
-
    struct libkk_reset_query_args info = {
       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
       .results = results_bo->gpu + pool->query_start,
@@ -414,6 +425,31 @@ kk_mv_query_count(struct kk_cmd_buffer *cmd)
    return render->view_mask ? util_bitcount(render->view_mask) : 1;
 }
 
+static enum mtl_stages
+kk_query_stages(struct kk_query_pool *pool)
+{
+   enum mtl_stages stages = 0u;
+
+   /* The resolveCounterHeap runs on the blit stage and it needs to be available
+    * for the compute job to copy results to the bo. */
+   if (kk_pool_is_ts(pool))
+      stages |= MTL_STAGE_BLIT;
+
+   /* kk_cmd_write executions for query availability, timestamps or
+    * CopyQueryResults. */
+   stages |= MTL_STAGE_DISPATCH;
+
+   /* Occlusion queries */
+   if (kk_pool_is_oq(pool))
+      stages |= MTL_STAGE_FRAGMENT;
+
+   /* Fragment shaders count their invocations into statistics queries. */
+   if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
+      stages |= MTL_STAGE_FRAGMENT;
+
+   return stages;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                      uint32_t firstQuery, uint32_t queryCount)
@@ -426,10 +462,50 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    /* A prior timestamp write may have a resolve still pending. Land it before
     * the reset zeroes the pool BO, otherwise the deferred resolve would clobber
     * the reset and leave the query spuriously available. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
+   if (kk_cmd_has_pending_ts_resolves(cmd)) {
       cs_end(cmd);
+      kk_cmd_flush_ts_resolves(cmd);
+   }
+
+   /* The Vulkan spec section on vkCmdResetQueryPool states:
+    * This command defines an execution dependency between other query commands
+    * that reference the same query.
+    *
+    * The first synchronization scope includes all commands which reference
+    * the queries in queryPool indicated by firstQuery and queryCount that
+    * occur earlier in submission order.
+    *
+    * The second synchronization scope includes all commands which reference
+    * the queries in queryPool indicated by firstQuery and queryCount that
+    * occur later in submission order.
+    *
+    * The operation of this command happens after the first scope and happens
+    * before the second scope. */
+
+   struct mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+   enum mtl_stages query_stages = kk_query_stages(pool);
+
+   mtl_barrier_after_queue_stages(encoder, query_stages, MTL_STAGE_DISPATCH,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+   if (query_stages & used_stages) {
+      mtl_barrier_after_encoder_stages(encoder, query_stages & used_stages,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
+
+   if (query_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+      mtl_barrier_after_encoder_stages(
+         encoder, MTL_STAGE_DISPATCH,
+         query_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+         MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
+   mtl_barrier_after_stages(encoder, MTL_STAGE_DISPATCH, query_stages,
+                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 }
 
 typedef struct {
@@ -501,8 +577,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    if (pdev->settings.gpu_capture_enabled) {
       /* There is no counter heap because we are capturing. */
       libkk_write_u32(cmd, kk_grid_1d(1), true,
-                      kk_query_report_addr(dev, pool, query),
-                      0u);
+                      kk_query_report_addr(dev, pool, query), 0u);
 
       return;
    }
@@ -513,6 +588,43 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
    mtl_counter_heap *heap = NULL;
    uint32_t heap_index = 0;
+   bool compute_write = false;
+   bool waits = stage != VK_PIPELINE_STAGE_2_NONE &&
+                stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+
+   /* A timestamp written in a render encoder waits only for the earlier
+    * draws of that encoder. Unless the timestamp waits for nothing, end the
+    * render encoder and write it from a compute encoder, which waits for
+    * `stage` of all earlier commands. The next draw restarts the render
+    * pass. */
+   if (cmd->metal.render && waits)
+      cs_get_compute(cmd);
+
+   if (!waits && cmd->ts_shared.heap) {
+      /* Timestamps at NONE and TOP_OF_PIPE wait for nothing, so one with no
+       * encoder started since the last of them shares that one's sample.
+       * The report right after the run's last takes the value of the run's
+       * first when the run ends (kk_ts_run_end); any other resolves the
+       * sample like the timestamp that took it. */
+      assert(cmd->metal.render == NULL && cmd->metal.compute == NULL);
+      uint64_t addr = kk_query_report_addr(dev, pool, query);
+      if (count == 1u && cmd->ts_shared.consecutive &&
+          addr == cmd->ts_shared.first_addr +
+                     cmd->ts_shared.count * sizeof(uint64_t)) {
+         cmd->ts_shared.count++;
+         return;
+      }
+      cmd->ts_shared.consecutive = false;
+      for (uint32_t i = 0; i < count; i++) {
+         struct kk_ts_resolve resolve = {
+            .heap = cmd->ts_shared.heap,
+            .index = cmd->ts_shared.index,
+            .dst_addr = kk_query_report_addr(dev, pool, query + i),
+         };
+         util_dynarray_append(&cmd->ts_resolves, resolve);
+      }
+      return;
+   }
 
    if (cmd->metal.render) {
       /* If we've already issued a timestamp write for a render stage, reuse it
@@ -536,13 +648,21 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
          mtl_render_write_timestamp(cmd->metal.render, mtl_stage, heap,
                                     heap_index);
+         cmd->ts_written = true;
       }
    } else if (kk_timestamp_entry_take(cmd, &heap, &heap_index)) {
       /* compute encoder active or nothing active. If the latter, the write will
        * create a new compute encoder.  The timestamp write needs a dispatch of
        * its own before it (mtl_compute_write_timestamp).  This one rewrites
        * the low half of the sentinel the report already holds, which leaves
-       * the query unavailable until the resolve lands. */
+       * the query unavailable until the resolve lands. The write and the
+       * timestamp after it wait for `stage` of the earlier commands. */
+      enum mtl_stages stages = vk_pipeline_stages_to_mtl_stages(
+         stage, true, dev->vk.enabled_features.conditionalRendering);
+      stages |=
+         kk_cmd_add_chained_barrier_stages(cmd, stages, MTL_STAGE_DISPATCH);
+      kk_cmd_barrier(cmd, stages, MTL_STAGE_DISPATCH);
+
       libkk_write_u32(cmd, kk_grid_1d(1), true,
                       kk_query_report_addr(dev, pool, query),
                       (uint32_t)LIBKK_QUERY_UNAVAILABLE);
@@ -557,6 +677,8 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          return;
 
       mtl_compute_write_timestamp(cmd->metal.compute, heap, heap_index);
+      cmd->ts_written = true;
+      compute_write = true;
    }
 
    if (heap == NULL) {
@@ -576,6 +698,19 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          .dst_addr = kk_query_report_addr(dev, pool, query + i),
       };
       util_dynarray_append(&cmd->ts_resolves, resolve);
+   }
+
+   /* A compute encoder performs only the first few timestamp writes encoded
+    * in it (mtl_compute_write_timestamp), so each one ends its encoder. */
+   if (compute_write) {
+      cs_end(cmd);
+      if (!waits) {
+         cmd->ts_shared.heap = heap;
+         cmd->ts_shared.index = heap_index;
+         cmd->ts_shared.first_addr = kk_query_report_addr(dev, pool, query);
+         cmd->ts_shared.count = 1u;
+         cmd->ts_shared.consecutive = count == 1u;
+      }
    }
 }
 
@@ -654,7 +789,14 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * ...
     * Queries used with multiview rendering must not span subpasses, i.e.
     * they must begin and end in the same subpass.
+    *
+    * Inside a render pass, the writes wait for the render encoder when it
+    * ends (flush_post_render_writes). Outside one, they wait for the stages
+    * that write the query's results here.
     */
+   if (cmd->metal.render == NULL)
+      kk_cmd_barrier(cmd, kk_query_stages(pool), MTL_STAGE_DISPATCH);
+
    uint64_t addr = kk_query_available_addr(pool, query);
    uint32_t count = kk_mv_query_count(cmd);
    for (uint32_t i = 0; i < count; i++) {
@@ -696,7 +838,8 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
          return status;
    }
 
-   return vk_device_set_lost(&dev->vk, "query timeout");
+   return kk_device_set_lost(dev, "A query did not become available within %u s",
+                             (unsigned)(KK_QUERY_TIMEOUT / 1000000000ull));
 }
 
 static void
@@ -774,18 +917,23 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
    /* Timestamp results are resolved into the pool BO on a deferred command
     * buffer; make sure any pending resolve lands before this copy reads it.
     * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
+   if (kk_cmd_has_pending_ts_resolves(cmd)) {
       cs_end(cmd);
+      kk_cmd_flush_ts_resolves(cmd);
+   }
 
+   enum mtl_stages after_stages = kk_query_stages(pool);
+
+   /* We have no way to check availability of query results, so always sync. */
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
-   /* The resolveCounterHeap runs on the blit stage and it needs to be available
-    * for the compute job to copy results to the bo. */
-   mtl_barrier_after_queue_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_DISPATCH,
-                                  kk_pool_is_oq(pool)
-                                     ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
-                                     : MTL_VISIBILITY_OPTION_DEVICE);
-   if (kk_pool_is_oq(pool))
-      cmd->state.gfx.occlusion.visibility_used = true;
+   mtl_barrier_after_queue_stages(encoder, after_stages, MTL_STAGE_DISPATCH,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+   enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+   if (used_stages & after_stages)
+      mtl_barrier_after_encoder_stages(
+         encoder, after_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+         MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    struct kk_bo *results_bo =
       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
@@ -801,4 +949,13 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
       .reports_per_query = kk_reports_per_query(pool),
    };
    libkk_copy_queries_struct(cmd, kk_grid_1d(queryCount), false, args);
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   mtl_barrier_after_encoder_stages(
+      cmd->metal.compute, MTL_STAGE_DISPATCH,
+      enabled_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+      MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                            enabled_stages,
+                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 }

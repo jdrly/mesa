@@ -3684,8 +3684,6 @@ dEQP-VK.wsi.direct.swapchain.simulate_oom.pre_transform,Fail
 dEQP-VK.wsi.direct.swapchain.simulate_oom.present_mode,Fail
 
 # VKCTS 1.4.5.3 -> 1.4.6.1 uprev
-dEQP-VK.renderpasses.dynamic_rendering.partial_secondary_cmd_buff.local_read.interaction_with_shader_object,Fail
-dEQP-VK.renderpasses.dynamic_rendering.partial_secondary_cmd_buff.local_read.remap_single_attachment_shader_object,Fail
 dEQP-VK.wsi.direct.present_timing.basic.large_queue_size,Fail
 dEQP-VK.wsi.direct.present_timing.time_domain.calibration.clock_monotonic,Fail
 dEQP-VK.wsi.direct.present_timing.time_domain.calibration.clock_monotonic_raw,Fail
@@ -3694,8 +3692,6 @@ dEQP-VK.wsi.direct.present_timing.time_domain.calibration.present_stage_local,Fa
 dEQP-VK.wsi.direct.present_timing.time_domain.calibration.query_performance_counter,Fail
 dEQP-VK.wsi.direct.present_timing.time_domain.calibration.swapchain_local,Fail
 dEQP-VK.wsi.direct.present_timing.time_domain.properties.properties,Fail
-
-dEQP-VK.api.fill_and_update_buffer.dedicated_alloc.fill_buffer_vk_whole_size_device_address,Crash
 
 dEQP-VK.image.swapchain_mutable.direct.2d.b8g8r8a8_srgb_b8g8r8a8_snorm_clear_copy_format_list,Fail
 dEQP-VK.image.swapchain_mutable.direct.2d.b8g8r8a8_srgb_b8g8r8a8_snorm_copy_copy_format_list,Fail

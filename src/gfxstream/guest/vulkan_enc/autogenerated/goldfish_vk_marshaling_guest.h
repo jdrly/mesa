@@ -1748,6 +1748,12 @@ DEFINE_ALIAS_FUNCTION(unmarshal_VkMemoryDedicatedAllocateInfo,
                       unmarshal_VkMemoryDedicatedAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void unmarshal_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR* forUnmarshaling);
+
+#endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(unmarshal_VkBufferMemoryRequirementsInfo2,
                       unmarshal_VkBufferMemoryRequirementsInfo2KHR)
@@ -2102,6 +2108,21 @@ DEFINE_ALIAS_FUNCTION(unmarshal_VkPipelineCreateFlags2CreateInfo,
 DEFINE_ALIAS_FUNCTION(unmarshal_VkBufferUsageFlags2CreateInfo,
                       unmarshal_VkBufferUsageFlags2CreateInfoKHR)
 
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void unmarshal_VkCooperativeMatrixPropertiesKHR(VulkanStreamGuest* vkStream,
+                                                VkStructureType rootType,
+                                                VkCooperativeMatrixPropertiesKHR* forUnmarshaling);
+
+void unmarshal_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* forUnmarshaling);
+
+void unmarshal_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR* forUnmarshaling);
+
+#define OP_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR 210157400
 #endif
 #ifdef VK_KHR_vertex_attribute_divisor
 DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceVertexAttributeDivisorProperties,
@@ -2504,6 +2525,42 @@ void unmarshal_VkPhysicalDeviceExtendedDynamicStateFeaturesEXT(
 #define OP_vkCmdSetStencilTestEnableEXT 286438749
 #define OP_vkCmdSetStencilOpEXT 277159578
 #endif
+#ifdef VK_EXT_host_image_copy
+DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceHostImageCopyFeatures,
+                      unmarshal_VkPhysicalDeviceHostImageCopyFeaturesEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceHostImageCopyProperties,
+                      unmarshal_VkPhysicalDeviceHostImageCopyPropertiesEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkMemoryToImageCopy, unmarshal_VkMemoryToImageCopyEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkImageToMemoryCopy, unmarshal_VkImageToMemoryCopyEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkCopyMemoryToImageInfo, unmarshal_VkCopyMemoryToImageInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkCopyImageToMemoryInfo, unmarshal_VkCopyImageToMemoryInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkCopyImageToImageInfo, unmarshal_VkCopyImageToImageInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkHostImageLayoutTransitionInfo,
+                      unmarshal_VkHostImageLayoutTransitionInfoEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkSubresourceHostMemcpySize,
+                      unmarshal_VkSubresourceHostMemcpySizeEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkHostImageCopyDevicePerformanceQuery,
+                      unmarshal_VkHostImageCopyDevicePerformanceQueryEXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkSubresourceLayout2, unmarshal_VkSubresourceLayout2EXT)
+
+DEFINE_ALIAS_FUNCTION(unmarshal_VkImageSubresource2, unmarshal_VkImageSubresource2EXT)
+
+#define OP_vkCopyMemoryToImageEXT 218832495
+#define OP_vkCopyImageToMemoryEXT 204695490
+#define OP_vkCopyImageToImageEXT 223534798
+#define OP_vkTransitionImageLayoutEXT 242817558
+#define OP_vkGetImageSubresourceLayout2EXT 296152177
+#endif
 #ifdef VK_EXT_shader_demote_to_helper_invocation
 DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures,
                       unmarshal_VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT)
@@ -2615,15 +2672,10 @@ void unmarshal_VkPhysicalDeviceImageCompressionControlFeaturesEXT(
 void unmarshal_VkImageCompressionControlEXT(VulkanStreamGuest* vkStream, VkStructureType rootType,
                                             VkImageCompressionControlEXT* forUnmarshaling);
 
-DEFINE_ALIAS_FUNCTION(unmarshal_VkSubresourceLayout2, unmarshal_VkSubresourceLayout2EXT)
-
-DEFINE_ALIAS_FUNCTION(unmarshal_VkImageSubresource2, unmarshal_VkImageSubresource2EXT)
-
 void unmarshal_VkImageCompressionPropertiesEXT(VulkanStreamGuest* vkStream,
                                                VkStructureType rootType,
                                                VkImageCompressionPropertiesEXT* forUnmarshaling);
 
-#define OP_vkGetImageSubresourceLayout2EXT 296152177
 #endif
 #ifdef VK_EXT_4444_formats
 void unmarshal_VkPhysicalDevice4444FormatsFeaturesEXT(
@@ -2703,6 +2755,9 @@ void unmarshal_VkDebugMetadataGuestThreadIdGOOGLE(
 void unmarshal_VkGuestCapabilitiesGOOGLE(VulkanStreamGuest* vkStream, VkStructureType rootType,
                                          VkGuestCapabilitiesGOOGLE* forUnmarshaling);
 
+void unmarshal_VkHostPointerResolveGOOGLE(VulkanStreamGuest* vkStream, VkStructureType rootType,
+                                          VkHostPointerResolveGOOGLE* forUnmarshaling);
+
 #define OP_vkMapMemoryIntoAddressSpaceGOOGLE 20317
 #define OP_vkUpdateDescriptorSetWithTemplateSizedGOOGLE 20320
 #define OP_vkBeginCommandBufferAsyncGOOGLE 20321
@@ -2733,6 +2788,10 @@ void unmarshal_VkDebugMetadataGOOGLE(VulkanStreamGuest* vkStream, VkStructureTyp
                                      VkDebugMetadataGOOGLE* forUnmarshaling);
 
 #define OP_vkSetDebugMetadataAsyncGOOGLE 236453297
+#define OP_vkResetFencesAsyncGOOGLE 265428372
+#define OP_vkResetCommandPoolAsyncGOOGLE 283932813
+#define OP_vkResetDescriptorPoolAsyncGOOGLE 251966118
+#define OP_vkResetEventAsyncGOOGLE 211041550
 #endif
 #ifdef VK_EXT_border_color_swizzle
 void unmarshal_VkPhysicalDeviceBorderColorSwizzleFeaturesEXT(
@@ -2742,6 +2801,12 @@ void unmarshal_VkPhysicalDeviceBorderColorSwizzleFeaturesEXT(
 void unmarshal_VkSamplerBorderColorComponentMappingCreateInfoEXT(
     VulkanStreamGuest* vkStream, VkStructureType rootType,
     VkSamplerBorderColorComponentMappingCreateInfoEXT* forUnmarshaling);
+
+#endif
+#ifdef VK_EXT_non_seamless_cube_map
+void unmarshal_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* forUnmarshaling);
 
 #endif
 #ifdef VK_EXT_image_compression_control_swapchain
