@@ -46,7 +46,7 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+   if (kk_buffer_is_sparse(buffer)) {
       if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)
          p_atomic_set(&dev->sparse_aliased, 1u);
 
