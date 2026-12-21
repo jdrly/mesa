@@ -30,6 +30,7 @@ GL_OES_shader_multisample_interpolation on v3d
 GL_OES_texture_buffer on v3d
 GL_ARB_texture_buffer_object_rgb32 on v3d
 GL_EXT_texture_shadow_lod on v3d
+GL_EXT_demote_to_helper_invocation on v3d
 VK_KHR_zero_initialize_workgroup_memory on pvr
 VK_KHR_vulkan_memory_model on pvr
 VK_KHR_shader_untyped_pointers on pvr
@@ -42,3 +43,15 @@ VK_KHR_external_fence_capabilities on dzn
 VK_EXT_attachment_feedback_loop_dynamic_state on nvk
 VK_EXT_external_memory_acquire_unmodified on pvr
 VK_EXT_descriptor_buffer on panvk/v9+
+VK_KHR_variable_pointers on dzn
+cl_khr_semaphore on freedreno
+cl_khr_external_semaphore on freedreno
+cl_khr_external_semaphore_sync_fd on freedreno
+cl_khr_external_memory on freedreno
+cl_khr_external_memory_dma_buf on freedreno
+cl_khr_external_memory_opaque_fd on freedreno
+GL_EXT_YUV_target on panfrost/v9+
+cl_ext_buffer_device_address on asahi
+VK_EXT_shader_early_and_late_fragment_tests on RADV
+VK_EXT_memory_budget on pvr
+Advertise Mali G710 GPU support on Panfrost

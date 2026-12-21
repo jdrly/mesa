@@ -920,6 +920,18 @@ Intel driver environment variables
    If none of widths for particular shader stage was specified, then all
    widths are allowed.
 
+.. envvar:: INTEL_SIMD_DEBUG_SRCHASH
+
+   Limits :envvar:`INTEL_SIMD_DEBUG` to shaders with the given source
+   hash, written in ``0x``-prefixed hex (for example ``0x12345678``).
+   All other shaders are compiled as if :envvar:`INTEL_SIMD_DEBUG` were
+   unset.
+
+   Only anv supports this filter. With other Intel drivers, or if the
+   hash is invalid, :envvar:`INTEL_SIMD_DEBUG` applies to no shader. An
+   invalid nonempty value is reported to stderr. An empty value is
+   treated as unset.
+
 .. envvar:: INTEL_THREADS_PER_EU_MIN
 
    Allows the user to specify the minimum number of threads per execution unit (EU).
@@ -1437,6 +1449,13 @@ LLVMpipe driver environment variables
    emulated device reset if they were created before the last modification time.
 
    Currently not available on Windows.
+
+.. envvar:: LP_ELLIPTICAL_ANISO
+
+   if set to ``true``, place anisotropic filtering taps along the major
+   axis of the pixel footprint ellipse and spread them evenly over it,
+   instead of using the default pattern along the raw screen-space x or y
+   derivative. Defaults to false.
 
 VMware SVGA driver environment variables
 ----------------------------------------

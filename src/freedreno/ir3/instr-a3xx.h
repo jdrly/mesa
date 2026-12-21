@@ -6,8 +6,6 @@
 #ifndef INSTR_A3XX_H_
 #define INSTR_A3XX_H_
 
-#define PACKED __attribute__((__packed__))
-
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -206,6 +204,8 @@ typedef enum {
    OPC_MAD_F32_MUL2    = _OPC(3, 26),
    OPC_MAD_F16_DIV2    = _OPC(3, 27),
    OPC_MAD_F32_DIV2    = _OPC(3, 28),
+   OPC_MAD32_U16       = _OPC(3, 29),
+   OPC_MAD32_BF16      = _OPC(3, 30),
 
    /* category 4: */
    OPC_RCP             = _OPC(4, 0),

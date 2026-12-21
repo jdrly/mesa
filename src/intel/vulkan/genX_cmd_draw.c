@@ -187,6 +187,7 @@ get_push_range_address(struct anv_cmd_buffer *cmd_buffer,
    case ANV_DESCRIPTOR_SET_DESCRIPTORS:
       if (shader->bind_map.binding_mode == ANV_SHADER_BINDING_MODE_BUFFER) {
          return anv_address_from_u64(
+            cmd_buffer->device->info,
             anv_cmd_buffer_descriptor_buffer_address(
                cmd_buffer,
                bind_state->descriptor_buffers[range->index].buffer_index) +
@@ -216,7 +217,7 @@ get_push_range_address(struct anv_cmd_buffer *cmd_buffer,
    case ANV_DESCRIPTOR_SET_PUSH_POINTER: {
       uint64_t address =  *((uint64_t *)&bind_state->push_constants.client_data[range->index]);
       assert(address % ANV_UBO_ALIGNMENT == 0);
-      return anv_address_from_u64(address);
+      return anv_address_from_u64(cmd_buffer->device->info, address);
    }
 
    default: {
@@ -626,6 +627,7 @@ get_mesh_task_push_addr64(struct anv_cmd_buffer *cmd_buffer,
    }
 
    return anv_address_physical(
+      cmd_buffer->device->info,
       anv_address_add(
          anv_cmd_buffer_gfx_push_constants_state_address(
             cmd_buffer, bind_state->push_constants_state),
@@ -756,8 +758,7 @@ cmd_buffer_maybe_flush_rt_writes(struct anv_cmd_buffer *cmd_buffer,
           * our render target messages in the shader always send the color.
           */
          anv_add_pending_pipe_bits(cmd_buffer,
-                                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                   0 /* src_stages */, 0 /* dst_stages */,
                                    ANV_PIPE_RT_BTI_CHANGE,
                                    "change RT due to shader outputs");
       }
@@ -790,7 +791,8 @@ cmd_buffer_flush_vertex_buffers(struct anv_cmd_buffer *cmd_buffer,
             .MOCS = binding->mocs,
             .AddressModifyEnable = true,
             .BufferPitch = stride,
-            .BufferStartingAddress = anv_address_from_u64(binding->addr),
+            .BufferStartingAddress = anv_address_from_u64(cmd_buffer->device->info,
+                                                          binding->addr),
 #if GFX_VER >= 12
             .L3BypassDisable = true,
 #endif
@@ -815,6 +817,101 @@ cmd_buffer_flush_vertex_buffers(struct anv_cmd_buffer *cmd_buffer,
       GENX(VERTEX_BUFFER_STATE_pack)(&cmd_buffer->batch, &p[1 + i * 4], &state);
       i++;
    }
+}
+
+static inline void
+cmd_buffer_emit_xfb_buffers(struct anv_cmd_buffer *cmd_buffer)
+{
+   struct anv_device *device = cmd_buffer->device;
+   struct mi_builder b;
+   mi_builder_init(&b, device->info, &cmd_buffer->batch);
+   mi_builder_set_mocs(&b, isl_mocs(&device->isl_dev, 0, false));
+
+   const bool maybe_skip_xfb_buffers_init =
+      cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      !cmd_buffer->state.gfx.xfb_bindings_emitted;
+   struct mi_goto_target t = MI_GOTO_TARGET_INIT;
+   if (maybe_skip_xfb_buffers_init) {
+      mi_goto_if(&b,
+                 mi_inot(&b,
+                         mi_iand(&b,
+                                 mi_reg32(ANV_EMITTED_POINTERS_REG32),
+                                 mi_imm(ANV_EMITTED_POINTERS_REG32_SO_BUFFER))),
+              &t);
+   }
+
+   /* Wa_16011411144:
+    *
+    * SW must insert a PIPE_CONTROL cmd before and after the
+    * 3dstate_so_buffer_index_0/1/2/3 states to ensure so_buffer_index_*
+    * state is not combined with other state changes.
+    */
+   if (intel_needs_workaround(device->info, 16011411144)) {
+      anv_add_pending_pipe_bits(cmd_buffer,
+                                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "before SO_BUFFER change WA");
+      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+   }
+
+   /* We don't need any per-buffer dirty tracking because you're not
+    * allowed to bind different XFB buffers while XFB is enabled.
+    */
+   for (unsigned idx = 0; idx < MAX_XFB_BUFFERS; idx++) {
+      struct anv_xfb_binding *xfb = &cmd_buffer->state.gfx.xfb_bindings[idx];
+      anv_batch_emit(&cmd_buffer->batch, GENX(3DSTATE_SO_BUFFER), sob) {
+#if GFX_VER < 12
+         sob.SOBufferIndex = idx;
+#else
+         sob._3DCommandOpcode = 0;
+         sob._3DCommandSubOpcode = SO_BUFFER_INDEX_0_CMD + idx;
+#endif
+
+         if (cmd_buffer->state.gfx.xfb_enabled &&
+             xfb->addr != 0 && xfb->size != 0) {
+            sob.MOCS = xfb->mocs;
+            sob.SurfaceBaseAddress = anv_address_from_u64(cmd_buffer->device->info,
+                                                           xfb->addr);
+            sob.SOBufferEnable = true;
+            sob.StreamOffsetWriteEnable = false;
+            /* Size is in DWords - 1 */
+            sob.SurfaceSize = DIV_ROUND_UP(xfb->size, 4) - 1;
+         } else {
+            sob.MOCS = anv_mocs(device, NULL, 0);
+         }
+      }
+   }
+
+   if (intel_needs_workaround(device->info, 16011411144)) {
+      /* Wa_16011411144: also CS_STALL after touching SO_BUFFER change */
+      anv_add_pending_pipe_bits(cmd_buffer,
+                                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "after SO_BUFFER change WA");
+      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+   } else if (GFX_VER >= 10) {
+      /* CNL and later require a CS stall after 3DSTATE_SO_BUFFER */
+      anv_add_pending_pipe_bits(cmd_buffer,
+                                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "after 3DSTATE_SO_BUFFER call");
+   }
+
+   if (!cmd_buffer->state.gfx.xfb_bindings_emitted) {
+      mi_store(&b,
+               mi_reg32(ANV_EMITTED_POINTERS_REG32),
+               mi_ior(&b,
+                      mi_reg32(ANV_EMITTED_POINTERS_REG32),
+                      mi_imm(ANV_EMITTED_POINTERS_REG32_SO_BUFFER)));
+   }
+
+   if (maybe_skip_xfb_buffers_init)
+      mi_goto_target(&b, &t);
+
+   cmd_buffer->state.gfx.xfb_bindings_emitted = true;
 }
 
 /** Flush 3D state programming except binding tables & push constants */
@@ -855,7 +952,8 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
       }
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
+   if ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
        (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_PS))
       cmd_buffer_maybe_flush_rt_writes(cmd_buffer, gfx, dyn);
 
@@ -887,7 +985,16 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
    if (vb_emit) {
       cmd_buffer_flush_vertex_buffers(cmd_buffer, vb_emit);
       cmd_buffer->state.gfx.vb_dirty &= ~vb_emit;
+      cmd_buffer->state.gfx.vb_emitted |= vb_emit;
    }
+
+   /* If the current shaders are writing XFB outputs, make sure the output
+    * buffers are initialized.
+    */
+   if (!gfx->xfb_enabled &&
+       !cmd_buffer->state.gfx.xfb_bindings_emitted &&
+       anv_gfx_uses_streamout(gfx))
+      cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_XFB_ENABLE;
 
    const bool any_dynamic_state_dirty =
       vk_dynamic_graphics_state_any_dirty(dyn);
@@ -895,66 +1002,8 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
    if (!cmd_buffer->state.gfx.dirty && !any_dynamic_state_dirty)
       return;
 
-   if (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_XFB_ENABLE) {
-      /* Wa_16011411144:
-       *
-       * SW must insert a PIPE_CONTROL cmd before and after the
-       * 3dstate_so_buffer_index_0/1/2/3 states to ensure so_buffer_index_*
-       * state is not combined with other state changes.
-       */
-      if (intel_needs_workaround(device->info, 16011411144)) {
-         anv_add_pending_pipe_bits(cmd_buffer,
-                                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                   ANV_PIPE_CS_STALL_BIT,
-                                   "before SO_BUFFER change WA");
-         genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
-      }
-
-      /* We don't need any per-buffer dirty tracking because you're not
-       * allowed to bind different XFB buffers while XFB is enabled.
-       */
-      for (unsigned idx = 0; idx < MAX_XFB_BUFFERS; idx++) {
-         struct anv_xfb_binding *xfb = &cmd_buffer->state.gfx.xfb_bindings[idx];
-         anv_batch_emit(&cmd_buffer->batch, GENX(3DSTATE_SO_BUFFER), sob) {
-#if GFX_VER < 12
-            sob.SOBufferIndex = idx;
-#else
-            sob._3DCommandOpcode = 0;
-            sob._3DCommandSubOpcode = SO_BUFFER_INDEX_0_CMD + idx;
-#endif
-
-            if (cmd_buffer->state.gfx.xfb_enabled &&
-                xfb->addr != 0 && xfb->size != 0) {
-               sob.MOCS = xfb->mocs;
-               sob.SurfaceBaseAddress = anv_address_from_u64(xfb->addr);
-               sob.SOBufferEnable = true;
-               sob.StreamOffsetWriteEnable = false;
-               /* Size is in DWords - 1 */
-               sob.SurfaceSize = DIV_ROUND_UP(xfb->size, 4) - 1;
-            } else {
-               sob.MOCS = anv_mocs(device, NULL, 0);
-            }
-         }
-      }
-
-      if (intel_needs_workaround(device->info, 16011411144)) {
-         /* Wa_16011411144: also CS_STALL after touching SO_BUFFER change */
-         anv_add_pending_pipe_bits(cmd_buffer,
-                                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                   ANV_PIPE_CS_STALL_BIT,
-                                   "after SO_BUFFER change WA");
-         genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
-      } else if (GFX_VER >= 10) {
-         /* CNL and later require a CS stall after 3DSTATE_SO_BUFFER */
-         anv_add_pending_pipe_bits(cmd_buffer,
-                                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                   ANV_PIPE_CS_STALL_BIT,
-                                   "after 3DSTATE_SO_BUFFER call");
-      }
-   }
+   if (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_XFB_ENABLE)
+      cmd_buffer_emit_xfb_buffers(cmd_buffer);
 
    /* Flush the runtime state into the HW state tracking */
    if (cmd_buffer->state.gfx.dirty || any_dynamic_state_dirty)
@@ -1004,6 +1053,7 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS)
       cmd_buffer->state.descriptors_dirty |= VK_SHADER_STAGE_FRAGMENT_BIT;
 
+   cmd_buffer->state.gfx.emitted |= cmd_buffer->state.gfx.dirty;
    cmd_buffer->state.gfx.dirty = 0;
 }
 
@@ -1794,7 +1844,8 @@ void genX(CmdDrawIndirectByteCount2EXT)(
       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
 
    struct anv_address counter_addr =
-      anv_address_from_u64(pCounterInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info,
+                           pCounterInfo->addressRange.address);
 
    struct mi_builder b;
    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
@@ -2150,7 +2201,7 @@ void genX(CmdDrawIndirect2KHR)(
    trace_intel_begin_draw_indirect(&cmd_buffer->trace);
 
    struct anv_address indirect_data_addr =
-      anv_address_from_u64(pInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->addressRange.address);
    uint64_t stride =
       MAX2(pInfo->addressRange.stride, sizeof(VkDrawIndirectCommand));
 
@@ -2191,7 +2242,7 @@ void genX(CmdDrawIndexedIndirect2KHR)(
    trace_intel_begin_draw_indexed_indirect(&cmd_buffer->trace);
 
    struct anv_address indirect_data_addr =
-      anv_address_from_u64(pInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->addressRange.address);
    uint64_t stride =
       MAX2(pInfo->addressRange.stride, sizeof(VkDrawIndexedIndirectCommand));
 
@@ -2380,11 +2431,11 @@ void genX(CmdDrawIndirectCount2KHR)(
    trace_intel_begin_draw_indirect_count(&cmd_buffer->trace);
 
    struct anv_address indirect_data_address =
-      anv_address_from_u64(pInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->addressRange.address);
    uint64_t stride =
       MAX2(pInfo->addressRange.stride, sizeof(VkDrawIndirectCommand));
    struct anv_address count_address =
-      anv_address_from_u64(pInfo->countAddressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->countAddressRange.address);
 
    if (execute_indirect_draw_supported(cmd_buffer)) {
       genX(cmd_buffer_emit_execute_indirect_draws)(
@@ -2423,11 +2474,11 @@ void genX(CmdDrawIndexedIndirectCount2KHR)(
    trace_intel_begin_draw_indexed_indirect_count(&cmd_buffer->trace);
 
    struct anv_address indirect_data_address =
-      anv_address_from_u64(pInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->addressRange.address);
    uint64_t stride =
       MAX2(pInfo->addressRange.stride, sizeof(VkDrawIndexedIndirectCommand));
    struct anv_address count_address =
-      anv_address_from_u64(pInfo->countAddressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->countAddressRange.address);
 
    if (execute_indirect_draw_supported(cmd_buffer)) {
       genX(cmd_buffer_emit_execute_indirect_draws)(
@@ -2491,8 +2542,8 @@ void genX(CmdBeginTransformFeedback2EXT)(
           idx - firstCounterRange < counterRangeCount &&
           pCounterInfos[cb_idx].addressRange.size != 0) {
          mi_store(&b, mi_reg32(GENX(SO_WRITE_OFFSET0_num) + idx * 4),
-                  mi_mem32(anv_address_from_u64(
-                              pCounterInfos[cb_idx].addressRange.address)));
+                  mi_mem32(anv_address_from_u64(cmd_buffer->device->info,
+                                                pCounterInfos[cb_idx].addressRange.address)));
       } else {
          mi_store(&b, mi_reg32(GENX(SO_WRITE_OFFSET0_num) + idx * 4),
                   mi_imm(0));
@@ -2543,6 +2594,7 @@ void genX(CmdEndTransformFeedback2EXT)(
           pCounterInfos[cb_idx].addressRange.size != 0) {
          anv_batch_emit(&cmd_buffer->batch, GENX(MI_STORE_REGISTER_MEM), srm) {
             srm.MemoryAddress    = anv_address_from_u64(
+               cmd_buffer->device->info,
                pCounterInfos[cb_idx].addressRange.address);
             srm.RegisterAddress  = GENX(SO_WRITE_OFFSET0_num) + idx * 4;
          }
@@ -2650,7 +2702,7 @@ void genX(CmdDrawMeshTasksIndirect2EXT)(
                         "draw mesh indirect", pInfo->drawCount);
 
    struct anv_address indirect_data_addr =
-      anv_address_from_u64(pInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->addressRange.address);
    uint64_t stride =
       MAX2(pInfo->addressRange.stride, sizeof(VkDrawMeshTasksIndirectCommandEXT));
 
@@ -2709,11 +2761,11 @@ void genX(CmdDrawMeshTasksIndirectCount2EXT)(
    trace_intel_begin_draw_mesh_indirect_count(&cmd_buffer->trace);
 
    struct anv_address indirect_data_addr =
-      anv_address_from_u64(pInfo->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->addressRange.address);
    uint64_t stride =
       MAX2(pInfo->addressRange.stride, sizeof(VkDrawMeshTasksIndirectCommandEXT));
    struct anv_address count_addr =
-      anv_address_from_u64(pInfo->countAddressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info, pInfo->countAddressRange.address);
 
 
    if (execute_indirect_draw_supported(cmd_buffer)) {

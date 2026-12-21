@@ -48,12 +48,8 @@ get_model_files(const std::string &device_id)
    std::vector<std::string> tests;
 
    auto work_dir = get_work_dir();
-   if (!std::filesystem::exists(work_dir)) {
-      fprintf(stderr, "Test artifacts directory not found: %s\n"
-              "Run 'meson compile -C build' to generate test data.\n",
-              work_dir.c_str());
+   if (!std::filesystem::exists(work_dir))
       return tests;
-   }
 
    /* Scan for <device>.pte files in <work_dir>/<model>/<op>/<device>.pte */
    std::string pte_name = device_id + ".pte";
@@ -123,6 +119,14 @@ load_meta(const std::filesystem::path &meta_path)
    }
 
     JSON_Object *obj = json_value_get_object(root);
+
+    const char *build_id = json_object_get_string(obj, "libtorx_build_id");
+    if (build_id)
+        meta.libtorx_build_id = build_id;
+    const char *sources_hash =
+        json_object_get_string(obj, "torx_sources_hash");
+    if (sources_hash)
+        meta.torx_sources_hash = sources_hash;
 
     size_t num_outputs = (size_t)json_object_get_number(obj, "num_outputs");
     JSON_Array *scales_arr = json_object_get_array(obj, "output_scales");

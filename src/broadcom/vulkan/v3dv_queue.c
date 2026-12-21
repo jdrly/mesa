@@ -338,16 +338,14 @@ export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int
                                      &tmp_fd);
 
       if (err) {
-         close(*fd);
          return vk_errorf(queue, VK_ERROR_UNKNOWN,
                           "sync file export failed: %m");
       }
 
       err = sync_accumulate("v3dv", fd, tmp_fd);
+      close(tmp_fd);
 
       if (err) {
-         close(tmp_fd);
-         close(*fd);
          return vk_errorf(queue, VK_ERROR_UNKNOWN,
                           "failed to accumulate sync files: %m");
       }
@@ -399,7 +397,7 @@ handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job, uint32_
    }
 
 fail:
-   if (info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR)
+   if (fd >= 0)
       close(fd);
 
    cnd_broadcast(&job->device->query_ended);
@@ -1066,7 +1064,7 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
    for (int i = 0; i < V3DV_QUEUE_COUNT; i++)
       queue->last_job_syncs.first[i] = true;
 
-   struct v3dv_barrier_state pending_barrier = { 0 };
+   struct v3dv_barrier_state pending_barrier = queue->pending_barrier;
    struct v3dv_job *first_suspend_job = NULL;
    struct v3dv_job *current_suspend_job = NULL;
    bool has_jobs = false;
@@ -1091,9 +1089,9 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
          if (job->resuming) {
             assert(first_suspend_job);
             assert(current_suspend_job);
-            v3d_X((&job->device->devinfo), job_patch_resume_address)(first_suspend_job,
-                                                          current_suspend_job,
-                                                          job);
+            v3d_X((&job->device->devinfo), job_patch_resume)(first_suspend_job,
+                                                             current_suspend_job,
+                                                             job);
             current_suspend_job = NULL;
          }
 
@@ -1157,6 +1155,8 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
             return result;
       }
    }
+
+   queue->pending_barrier = pending_barrier;
 
    return VK_SUCCESS;
 }

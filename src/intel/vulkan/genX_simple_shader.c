@@ -384,11 +384,15 @@ genX(emit_simpler_shader_init_fragment)(struct anv_simple_shader *state)
    memcpy(&state->cmd_buffer->state.gfx.urb_cfg, &urb_cfg,
           sizeof(urb_cfg));
 
-   state->cmd_buffer->state.gfx.vb_dirty = BITFIELD_BIT(0);
-   state->cmd_buffer->state.gfx.dirty |= ~(ANV_CMD_DIRTY_INDEX_BUFFER |
-                                           ANV_CMD_DIRTY_XFB_ENABLE |
-                                           ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
-                                           ANV_CMD_DIRTY_INDEX_TYPE);
+   const uint32_t vb_dirty = BITFIELD_BIT(0);
+   const anv_cmd_dirty_mask_t dirty = ~(ANV_CMD_DIRTY_INDEX_BUFFER |
+                                        ANV_CMD_DIRTY_XFB_ENABLE |
+                                        ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
+                                        ANV_CMD_DIRTY_INDEX_TYPE);
+   state->cmd_buffer->state.gfx.vb_dirty |= vb_dirty;
+   state->cmd_buffer->state.gfx.vb_emitted |= vb_dirty;
+   state->cmd_buffer->state.gfx.dirty |= dirty;
+   state->cmd_buffer->state.gfx.emitted |= dirty;
    /* We're reprogramming push constants and also
     * Wa_22011440098/Wa_18022330953 force us to reprogram */
    state->cmd_buffer->state.push_constants_dirty |= VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -488,8 +492,10 @@ genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
       struct anv_state vs_data_state =
          anv_state_stream_alloc(state->dynamic_state_stream,
                                 9 * sizeof(uint32_t), 32);
-      if (vs_data_state.map == NULL)
+      if (vs_data_state.map == NULL) {
+         anv_batch_set_error(state->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
+      }
 
       float x0 = 0.0f, x1 = MIN2(num_threads, 8192);
       float y0 = 0.0f, y1 = DIV_ROUND_UP(num_threads, 8192);
@@ -572,7 +578,8 @@ genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
       genX(emit_breakpoint)(batch, device, false);
    } else {
       const intel_shader_bin *bin = state->kernel->bin;
-      UNUSED const uint64_t push_addr64 = anv_address_physical(push_addr);
+      UNUSED const uint64_t push_addr64 =
+         anv_address_physical(device->info, push_addr);
       const struct intel_cs_dispatch_info dispatch =
          brw_cs_get_dispatch_info(devinfo, &bin->info, NULL);
 

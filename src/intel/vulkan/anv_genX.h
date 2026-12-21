@@ -282,6 +282,11 @@ void genX(blorp_init_dynamic_states)(struct blorp_context *context);
 void genX(blorp_exec)(struct blorp_batch *batch,
                       const struct blorp_params *params);
 
+void genX(utrace_blorp_exec)(struct blorp_batch *batch,
+                             const struct blorp_params *params);
+
+void genX(utrace_blorp_end)(struct blorp_batch *batch);
+
 void genX(batch_emit_secondary_call)(struct anv_batch *batch,
                                      struct anv_device *device,
                                      struct anv_address secondary_addr,
@@ -430,6 +435,14 @@ genX(emit_breakpoint)(struct anv_batch *batch,
    if (INTEL_DEBUG(DEBUG_DRAW_BKP) || INTEL_DEBUG(DEBUG_DISPATCH_BKP))
       genX(batch_emit_breakpoint)(batch, device, emit_before_draw_or_dispatch);
 }
+
+void
+genX(batch_emit_semaphore_wait)(struct anv_batch *batch,
+                                struct anv_device *device,
+                                uint8_t compare_op,
+                                bool register_poll,
+                                uint64_t value,
+                                struct anv_address addr);
 
 void
 genX(cmd_buffer_begin_companion)(struct anv_cmd_buffer *buffer,

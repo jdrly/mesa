@@ -406,7 +406,7 @@ tu_wait_fence(struct tu_device *dev,
    struct vdrm_device *vdrm = dev->vdev->vdrm;
    MESA_TRACE_FUNC();
 
-   if (!fence_before(dev->global_bo_map->userspace_fence, fence))
+   if (!tu_fence_before(dev->global_bo_map->userspace_fence, fence))
       return VK_SUCCESS;
 
    if (!timeout_ns)
@@ -901,7 +901,7 @@ virtio_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
 {
    MESA_TRACE_FUNC();
    bo->map = vdrm_bo_map(dev->vdev->vdrm, bo->gem_handle, bo->size, placed_addr);
-   if (bo->map == MAP_FAILED)
+   if (!bo->map)
       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
 
    return VK_SUCCESS;

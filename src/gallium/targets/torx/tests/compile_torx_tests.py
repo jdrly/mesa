@@ -50,6 +50,7 @@ import torch.ao.quantization.fx._decomposed  # noqa: F401
 from extract_subgraph import is_dequantize, is_quantize  # noqa: E402
 from compile_torx_common import (
     QuantisationError,
+    build_identity,
     check_quantisation,
     clone_inputs,
     compile_to_pte,
@@ -131,7 +132,15 @@ def _write_artifacts(out_dir, module, example_inputs, quant_outputs,
     }
     if output_convention is not None:
         meta["output_convention"] = output_convention
+    meta.update(build_identity())
     write_json(out_dir / (device + ".json"), meta)
+
+
+def _remove_device_artifacts(op_dir, device):
+    for path in [*op_dir.glob(device + "-input-*.data"),
+                 op_dir / (device + ".pte"),
+                 op_dir / (device + ".json")]:
+        path.unlink(missing_ok=True)
 
 
 def compile_op(op_dir, device):
@@ -139,6 +148,8 @@ def compile_op(op_dir, device):
     if not pt2_path.exists():
         print(f"op.pt2 not found in {op_dir}", file=sys.stderr)
         sys.exit(1)
+
+    _remove_device_artifacts(op_dir, device)
 
     ep = torch.export.load(str(pt2_path))
     module = ep.module()
@@ -195,6 +206,7 @@ def compile_model(pt2_path, out_dir, device, output_convention=None,
         sys.exit(1)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    _remove_device_artifacts(out_dir, device)
 
     ep = torch.export.load(str(pt2_path))
     module = ep.module()
@@ -295,6 +307,7 @@ def compile_all_ops(model_dir, device):
 
 def main():
     configure_known_warning_filters()
+    build_identity()
 
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()

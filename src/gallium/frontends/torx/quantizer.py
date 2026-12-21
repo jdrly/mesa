@@ -29,6 +29,7 @@ from .exir_to_gallium import (
     FUSABLE_ACTIVATION_OPS_ATEN,
     activation_is_absorbable,
     is_2x_resize,
+    keeps_last_axis_innermost,
 )
 
 Q_ANNOTATION_KEY = "quantization_annotation"
@@ -53,7 +54,7 @@ def _shares_input_quantization(node: fx.Node) -> bool:
     return False
 
 
-def _derive_conv_bias_qparams(obs_or_fqs):
+def _derive_bias_qparams(obs_or_fqs):
     """Derive a convolution's bias quantisation from its input activation
     and weight observers: bias scale is input_scale * weight_scale[c] per
     output channel, zero point 0, as the accumulator it feeds expects."""
@@ -187,6 +188,30 @@ class TorxQuantizer(Quantizer):
             _annotated=True,
         )
 
+    def _weighted_input_qspec_map(self, node: fx.Node) -> dict:
+        input_qspec_map = {}
+        input_act = node.args[0]
+        assert isinstance(input_act, fx.Node)
+        input_qspec_map[input_act] = self.io_spec
+
+        weight = node.args[1]
+        assert isinstance(weight, fx.Node)
+        input_qspec_map[weight] = self.weight_spec
+
+        if len(node.args) > 2:
+            bias = node.args[2]
+            if isinstance(bias, fx.Node):
+                input_qspec_map[bias] = DerivedQuantizationSpec(
+                    derived_from=[(input_act, node),
+                                  (weight, node)],
+                    derive_qparams_fn=_derive_bias_qparams,
+                    dtype=qint32,
+                    quant_min=-(2 ** 31) + 1,
+                    quant_max=2 ** 31 - 1,
+                    qscheme=per_channel_symmetric,
+                    ch_axis=0)
+        return input_qspec_map
+
     def _sigmoid_output_spec(self, node: fx.Node) -> QuantizationSpec:
         """Return sigmoid's output spec, pinned to [0, 1] unless a consumer
         would make other tensors share that range."""
@@ -200,31 +225,19 @@ class TorxQuantizer(Quantizer):
                 continue
             if node.op == "call_function":
                 if node.target == torch.ops.aten.conv2d.default:
-                    input_qspec_map = {}
-                    input_act = node.args[0]
-                    assert isinstance(input_act, fx.Node)
-                    input_qspec_map[input_act] = self.io_spec
-
-                    weight = node.args[1]
-                    assert isinstance(weight, fx.Node)
-                    input_qspec_map[weight] = self.weight_spec
-
-                    if len(node.args) > 2:
-                        bias = node.args[2]
-                        if isinstance(bias, fx.Node):
-                            input_qspec_map[bias] = DerivedQuantizationSpec(
-                                derived_from=[(input_act, node),
-                                              (weight, node)],
-                                derive_qparams_fn=_derive_conv_bias_qparams,
-                                dtype=qint32,
-                                quant_min=-(2 ** 31) + 1,
-                                quant_max=2 ** 31 - 1,
-                                qscheme=per_channel_symmetric,
-                                ch_axis=0)
+                    input_qspec_map = self._weighted_input_qspec_map(node)
 
                     # Fused conv+activation: output Q/DQ goes after the
                     # activation so the observer sees clamped values.
                     self._annotate_with_optional_fused_act(node, input_qspec_map)
+
+                elif node.target == torch.ops.aten.linear.default:
+                    if keeps_last_axis_innermost(node):
+                        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                            input_qspec_map=self._weighted_input_qspec_map(node),
+                            output_qspec=self.io_spec,
+                            _annotated=True,
+                        )
 
                 elif node.target in (torch.ops.aten.add.Tensor,
                                      torch.ops.aten.add_.Tensor):

@@ -194,7 +194,7 @@ fill_state_base_addr(struct anv_cmd_buffer *cmd_buffer,
       const uint64_t surfaces_addr =
          ROUND_DOWN_TO(
             cmd_buffer->state.descriptor_heap.surfaces_address == 0 ?
-            anv_address_physical(device->workaround_address) :
+            anv_address_physical(device->info, device->workaround_address) :
             cmd_buffer->state.descriptor_heap.surfaces_address,
             4096);
       const uint64_t surfaces_size =
@@ -230,7 +230,7 @@ fill_state_base_addr(struct anv_cmd_buffer *cmd_buffer,
       const uint64_t surfaces_addr =
          ROUND_DOWN_TO(
             cmd_buffer->state.descriptor_buffers.surfaces_buffer == -1 ?
-            anv_address_physical(device->workaround_address) :
+            anv_address_physical(device->info, device->workaround_address) :
             cmd_buffer->state.descriptor_buffers.address[
                cmd_buffer->state.descriptor_buffers.surfaces_buffer],
             4096);
@@ -449,11 +449,15 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
    assert(!cmd_buffer->device->physical->uses_efficient_64bit);
 
 #if GFX_VERx10 >= 125
+   struct anv_device *device = cmd_buffer->device;
    struct anv_address btp = anv_cmd_buffer_surface_base_address(cmd_buffer);
-   if (anv_address_equals(cmd_buffer->state.btp, btp))
+   if (anv_address_equals(cmd_buffer->device->info, cmd_buffer->state.btp, btp))
       return;
 
-   struct anv_device *device = cmd_buffer->device;
+   /* Set the lowest bit to ensure we don't skip programming for 0 offset. */
+   const uint32_t btp_offset =
+      (anv_address_physical(device->info, btp) -
+       device->physical->va.binding_table_pool.addr) | 1;
    const uint32_t mocs = isl_mocs(&device->isl_dev, 0, false);
 
    trace_intel_begin_btp(cmd_buffer->batch.trace);
@@ -470,8 +474,7 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
    mi_builder_set_mocs(&b, isl_mocs(&device->isl_dev, 0, false));
    struct mi_goto_target t = MI_GOTO_TARGET_INIT;
    mi_goto_if(&b,
-              mi_ieq(&b, mi_reg64(ANV_BTP_ADDR_REG),
-                         mi_imm(anv_address_physical(btp))),
+              mi_ieq(&b, mi_reg32(ANV_BTP_ADDR_REG32), mi_imm(btp_offset)),
               &t);
 
    /* We're changing base location of binding tables which affects the state
@@ -503,15 +506,15 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
                                  ANV_PIPE_STATE_CACHE_INVALIDATE_BIT,
                                  "post BINDING_TABLE_POOL_ALLOC invalidate");
 
-   mi_store(&b, mi_reg64(ANV_BTP_ADDR_REG),
-                mi_imm(anv_address_physical(btp)));
+   mi_store(&b, mi_reg32(ANV_BTP_ADDR_REG32), mi_imm(btp_offset));
 
    mi_goto_target(&b, &t);
 
    cmd_buffer->batch.trace = tmp_trace;
    cmd_buffer->state.btp = btp;
 
-   trace_intel_end_btp(cmd_buffer->batch.trace, anv_address_physical(btp));
+   trace_intel_end_btp(cmd_buffer->batch.trace,
+                       anv_address_physical(device->info, btp));
 
 #else /* GFX_VERx10 < 125 */
    genX(cmd_buffer_emit_state_base_address)(cmd_buffer);
@@ -1628,14 +1631,9 @@ genX(invalidate_aux_map)(struct anv_batch *batch,
        *    "Poll Aux Invalidation bit once the invalidation is set
        *     (Register 4208 bit 0)"
        */
-      anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-         sem.CompareOperation = COMPARE_SAD_EQUAL_SDD;
-         sem.WaitMode = PollingMode;
-         sem.RegisterPollMode = true;
-         sem.SemaphoreDataDword = 0x0;
-         sem.SemaphoreAddress =
-            anv_address_from_u64(register_addr);
-      }
+      genX(batch_emit_semaphore_wait)(batch, device, COMPARE_SAD_EQUAL_SDD,
+                                      true, 0x0,
+                                      anv_address_from_u64(device->info, register_addr));
    }
 #else
    assert(!device->info->has_aux_map);
@@ -1998,6 +1996,21 @@ emit_resource_barrier(struct anv_batch *batch,
 
 
 
+/* The PIPE_CONTROL command description says:
+ *
+ *    "Whenever a Binding Table Index (BTI) used by a Render Target Message
+ *     points to a different RENDER_SURFACE_STATE, SW must issue a Render
+ *     Target Cache Flush by enabling this bit. When render target flush is
+ *     set due to new association of BTI, PS Scoreboard Stall bit must be set
+ *     in this packet."
+ *
+ * On Gfx12.5+ the pixel scoreboard stall is PSS Stall Sync.
+ */
+#define ANV_PIPE_RT_BTI_CHANGE_PC_BITS                         \
+   (ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |                   \
+    (GFX_VERx10 >= 125 ? ANV_PIPE_PSS_STALL_SYNC_BIT :         \
+                         ANV_PIPE_STALL_AT_SCOREBOARD_BIT))
+
 ALWAYS_INLINE static enum anv_pipe_bits
 genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
                               struct anv_device *device,
@@ -2027,6 +2040,22 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
       src_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
       dst_stages |= VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
       cmd_buffer->state.rt.trace_rays_active = false;
+   }
+
+   /* RESOURCE_BARRIER can't handle ANV_PIPE_RT_BTI_CHANGE (see
+    * can_use_resource_barrier()), but that shouldn't push the rest of the
+    * barrier it got merged with to PIPE_CONTROL. Emit the PIPE_CONTROL
+    * required for a BTI change on its own first, then the rest as a
+    * RESOURCE_BARRIER.
+    */
+   if ((bits & ANV_PIPE_RT_BTI_CHANGE) &&
+       can_use_resource_barrier(device->info, batch->engine_class,
+                                src_stages, dst_stages,
+                                bits & ~ANV_PIPE_RT_BTI_CHANGE,
+                                signal_addr, wait_addr)) {
+      genx_batch_emit_pipe_control(batch, device->info, current_pipeline,
+                                   ANV_PIPE_RT_BTI_CHANGE_PC_BITS);
+      bits &= ~ANV_PIPE_RT_BTI_CHANGE;
    }
 
    if (can_use_resource_barrier(device->info, batch->engine_class,
@@ -2118,8 +2147,7 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
 
     if (bits & ANV_PIPE_RT_BTI_CHANGE) {
        bits &= ~ANV_PIPE_RT_BTI_CHANGE;
-       bits |= ANV_PIPE_STALL_AT_SCOREBOARD_BIT |
-               ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT;
+       bits |= ANV_PIPE_RT_BTI_CHANGE_PC_BITS;
     }
 
 
@@ -2451,6 +2479,7 @@ genX(cmd_buffer_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer)
          }
       }
 #endif
+      cmd_buffer->state.rhwo_optimization_set = true;
       cmd_buffer->state.rhwo_optimization_enabled =
          cmd_buffer->state.pending_rhwo_optimization_enabled;
    }
@@ -3357,7 +3386,8 @@ update_descriptor_set_surface_state(struct anv_cmd_buffer *cmd_buffer,
          cmd_buffer->device, surface_state.map,
          format, ISL_SWIZZLE_IDENTITY,
          ISL_SURF_USAGE_CONSTANT_BUFFER_BIT,
-         anv_address_from_u64(bind_state->descriptor_buffers[set_idx].address),
+         anv_address_from_u64(cmd_buffer->device->info,
+                              bind_state->descriptor_buffers[set_idx].address),
          set_size, 1);
 
       bind_state->descriptor_buffers[set_idx].state = surface_state;
@@ -3585,16 +3615,19 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
             continue;
 
          uint64_t offset =
-            anv_address_physical(set->desc_surface_addr) -
+            anv_address_physical(cmd_buffer->device->info, set->desc_surface_addr) -
             anv_physical_device_get_internal_surface_state_pool_va(cmd_buffer->device->physical)->addr;
          assert((offset & ~ANV_DESCRIPTOR_SET_OFFSET_MASK) == 0);
          assert((dyn_set_offset & ANV_DESCRIPTOR_SET_OFFSET_MASK) == 0);
 
          UPDATE_PUSH(push->legacy.sets[i].surfaces_offset, offset | dyn_set_offset);
          UPDATE_PUSH(push->legacy.sets[i].samplers_offset,
-                     anv_address_physical(set->desc_sampler_addr) -
+                     anv_address_physical(cmd_buffer->device->info, set->desc_sampler_addr) -
                      anv_physical_device_get_dynamic_state_pool_va(cmd_buffer->device->physical)->addr);
-         for (uint32_t j = 0; j < set->layout->vk.dynamic_descriptor_count; j++) {
+         for (uint32_t j = 0;
+              j < set->layout->vk.dynamic_descriptor_count &&
+              (dyn_set_offset + j) < ARRAY_SIZE(push->legacy.dynamic_offsets);
+              j++) {
             UPDATE_PUSH(push->legacy.dynamic_offsets[dyn_set_offset + j],
                         bind_state->dynamic_offsets[i].offsets[j]);
          }
@@ -4559,6 +4592,13 @@ genX(CmdExecuteCommands)(
             secondary->state.gfx.hiz_planes_disabled;
       }
 
+      if (secondary->state.rhwo_optimization_set) {
+         container->state.rhwo_optimization_enabled =
+            container->state.pending_rhwo_optimization_enabled =
+            secondary->state.rhwo_optimization_enabled;
+      }
+
+      container->state.gfx.xfb_bindings_emitted |= secondary->state.gfx.xfb_bindings_emitted;
       container->state.gfx.viewport_set |= secondary->state.gfx.viewport_set;
 
       /* Copy the mode of the secondary if set, at the next draw if things
@@ -4600,6 +4640,15 @@ genX(CmdExecuteCommands)(
       BITSET_OR(container->state.gfx.dyn_state.emit_dirty,
                 container->state.gfx.dyn_state.emit_dirty,
                 secondary->state.gfx.dyn_state.emitted);
+
+      container->state.gfx.dirty |= secondary->state.gfx.emitted;
+      container->state.gfx.vb_dirty |= secondary->state.gfx.vb_emitted;
+
+      if (secondary->state.compute.cfe_state_emitted)
+         container->state.compute.scratch_size = secondary->state.compute.scratch_size;
+
+      if (secondary->state.compute.shader)
+         container->state.compute.pipeline_dirty = true;
    }
 
    /* The secondary isn't counted in our VF cache tracking so we need to
@@ -4628,6 +4677,15 @@ genX(CmdExecuteCommands)(
    container->state.current_l3_config = NULL;
    container->state.current_hash_scale = 0;
    container->state.gfx.push_constant_stages = 0;
+   /* Force reemission of 3DSTATE_CONSTANT* commands in case a secondary set
+    * any of them.
+    */
+   container->state.push_constants_dirty = ~0;
+   /* Force reemission of 3DSTATE_BINDING_TABLE_POINTERS* commands in case a
+    * secondary set any of them.
+    */
+   container->state.descriptors_pointers_dirty =
+   VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
 
    memset(&container->state.gfx.urb_cfg, 0, sizeof(struct intel_urb_config));
 
@@ -5782,13 +5840,8 @@ genX(batch_emit_breakpoint)(struct anv_batch *batch,
          struct anv_address wait_addr =
             anv_state_pool_state_address(anv_device_get_dynamic_state_pool(device),
                                          device->breakpoint);
-
-         anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-            sem.WaitMode            = PollingMode;
-            sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-            sem.SemaphoreDataDword  = 0x1;
-            sem.SemaphoreAddress    = wait_addr;
-         }
+         genX(batch_emit_semaphore_wait)(batch, device, COMPARE_SAD_EQUAL_SDD,
+                                         false, 0x1, wait_addr);
       }
    }
 }
@@ -6098,7 +6151,8 @@ genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(struct anv_cmd_buffer *cmd_buffer
       dirty = &cmd_buffer->state.gfx.vb_dirty_ranges[vb_index];
    }
 
-   if (anv_gfx8_9_vb_cache_range_needs_workaround(bound, dirty,
+   if (anv_gfx8_9_vb_cache_range_needs_workaround(cmd_buffer->device->info,
+                                                  bound, dirty,
                                                   vb_address,
                                                   vb_size)) {
       anv_add_pending_pipe_bits(cmd_buffer,
@@ -6297,7 +6351,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
       anv_cmd_buffer_add_reloc_bo(cmd_buffer, depth_address.bo);
 
       info.depth_surf = &depth_surface->isl;
-      info.depth_address = anv_address_physical(depth_address);
+      info.depth_address = anv_address_physical(device->info, depth_address);
       info.depth_clear_value = anv_image_hiz_clear_value(image).f32[0];
 
       isl_surf_usage_flags_t isl_usage = ISL_SURF_USAGE_DEPTH_BIT;
@@ -6316,7 +6370,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
          anv_cmd_buffer_add_reloc_bo(cmd_buffer, hiz_address.bo);
 
          info.hiz_surf = &hiz_surface->isl;
-         info.hiz_address = anv_address_physical(hiz_address);
+         info.hiz_address = anv_address_physical(device->info, hiz_address);
       }
    }
 
@@ -6336,7 +6390,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
       info.stencil_surf = &stencil_surface->isl;
 
       info.stencil_aux_usage = image->planes[stencil_plane].aux_usage;
-      info.stencil_address = anv_address_physical(stencil_address);
+      info.stencil_address = anv_address_physical(device->info, stencil_address);
 
       isl_surf_usage_flags_t isl_usage = ISL_SURF_USAGE_STENCIL_BIT;
       if (anv_image_is_protected(image))
@@ -6408,7 +6462,7 @@ cmd_buffer_emit_cps_control_buffer(struct anv_cmd_buffer *cmd_buffer,
       info.view = &fsr_iview->planes[0].isl;
       info.surf = &fsr_iview->image->planes[0].primary_surface.isl;
       info.aux_usage = fsr_iview->image->planes[0].aux_usage;
-      info.address = anv_address_physical(addr);
+      info.address = anv_address_physical(device->info, addr);
       info.mocs =
          anv_mocs(device, fsr_iview->image->bindings[0].address.bo,
                   ISL_SURF_USAGE_CPB_BIT);
@@ -7014,8 +7068,7 @@ void genX(CmdBeginRendering)(
       * in the case that there are no RTs (depth-only rendering), though.
       */
       anv_add_pending_pipe_bits(cmd_buffer,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                0 /* src_stages */, 0 /* dst_stages */,
                                 ANV_PIPE_RT_BTI_CHANGE,
                                 "change RT");
    }
@@ -7246,7 +7299,8 @@ void genX(CmdBeginConditionalRendering2EXT)(
    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
    struct anv_cmd_state *cmd_state = &cmd_buffer->state;
    struct anv_address value_address =
-      anv_address_from_u64(pConditionalRenderingBegin->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info,
+                           pConditionalRenderingBegin->addressRange.address);
 
    const bool isInverted = pConditionalRenderingBegin->flags &
                            VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
@@ -7466,12 +7520,9 @@ void genX(CmdWaitEvents2)(
       }
 #endif
 
-      anv_batch_emit(&cmd_buffer->batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-         sem.WaitMode            = PollingMode;
-         sem.CompareOperation    = COMPARE_SAD_NOT_EQUAL_SDD;
-         sem.SemaphoreDataDword  = 0;
-         sem.SemaphoreAddress    = wait_addr;
-      }
+      genX(batch_emit_semaphore_wait)(&cmd_buffer->batch, cmd_buffer->device,
+                                      COMPARE_SAD_NOT_EQUAL_SDD, false, 0,
+                                      wait_addr);
 
       final_src_stages |= src_stages;
       final_dst_stages |= dst_stages;
@@ -7751,8 +7802,8 @@ void genX(batch_emit_secondary_call)(struct anv_batch *batch,
     * the primary's current batch address (immediately after the jump).
     */
    mi_relocate_store_imm(reloc,
-                         anv_address_physical(
-                            anv_batch_current_address(batch)));
+                         anv_address_physical(batch->devinfo,
+                                              anv_batch_current_address(batch)));
 }
 
 void *
@@ -7795,13 +7846,13 @@ genX(cmd_buffer_begin_companion_rcs_syncpoint)(
 #if GFX_VERx10 >= 125
    const struct intel_device_info *info = cmd_buffer->device->info;
    struct anv_state syncpoint =
-      anv_cmd_buffer_alloc_temporary_state(cmd_buffer, 2 * sizeof(uint32_t), 4);
+      anv_cmd_buffer_alloc_temporary_state(cmd_buffer, 2 * sizeof(uint64_t), 8);
    struct anv_address xcs_wait_addr =
       anv_cmd_buffer_temporary_state_address(cmd_buffer, syncpoint);
-   struct anv_address rcs_wait_addr = anv_address_add(xcs_wait_addr, 4);
+   struct anv_address rcs_wait_addr = anv_address_add(xcs_wait_addr, 8);
 
    /* Reset the sync point */
-   memset(syncpoint.map, 0, 2 * sizeof(uint32_t));
+   memset(syncpoint.map, 0, 2 * sizeof(uint64_t));
 
    struct mi_builder b;
 
@@ -7834,17 +7885,15 @@ genX(cmd_buffer_begin_companion_rcs_syncpoint)(
 
    {
       mi_builder_init(&b, info, &cmd_buffer->batch);
-      mi_store(&b, mi_mem32(rcs_wait_addr), mi_imm(0x1));
-      anv_batch_emit(&cmd_buffer->batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-         sem.WaitMode            = PollingMode;
-         sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-         sem.SemaphoreDataDword  = 0x1;
-         sem.SemaphoreAddress    = xcs_wait_addr;
-      }
+      mi_store(&b, mi_mem64(rcs_wait_addr), mi_imm(0x1));
+      genX(batch_emit_semaphore_wait)(&cmd_buffer->batch, cmd_buffer->device,
+                                      COMPARE_SAD_EQUAL_SDD, false, 0x1,
+                                      xcs_wait_addr);
+
       /* Make sure to reset the semaphore in case the command buffer is run
        * multiple times.
        */
-      mi_store(&b, mi_mem32(xcs_wait_addr), mi_imm(0x0));
+      mi_store(&b, mi_mem64(xcs_wait_addr), mi_imm(0x0));
    }
 
    /* On RCS:
@@ -7853,18 +7902,14 @@ genX(cmd_buffer_begin_companion_rcs_syncpoint)(
     */
    {
       mi_builder_init(&b, info, &cmd_buffer->companion_rcs_cmd_buffer->batch);
-      anv_batch_emit(&cmd_buffer->companion_rcs_cmd_buffer->batch,
-                     GENX(MI_SEMAPHORE_WAIT),
-                     sem) {
-         sem.WaitMode            = PollingMode;
-         sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-         sem.SemaphoreDataDword  = 0x1;
-         sem.SemaphoreAddress    = rcs_wait_addr;
-      }
+      genX(batch_emit_semaphore_wait)(
+         &cmd_buffer->companion_rcs_cmd_buffer->batch, cmd_buffer->device,
+         COMPARE_SAD_EQUAL_SDD, false, 0x1, rcs_wait_addr);
+
       /* Make sure to reset the semaphore in case the command buffer is run
        * multiple times.
        */
-      mi_store(&b, mi_mem32(rcs_wait_addr), mi_imm(0x0));
+      mi_store(&b, mi_mem64(rcs_wait_addr), mi_imm(0x0));
    }
 
    return syncpoint;
@@ -7898,7 +7943,7 @@ genX(cmd_buffer_end_companion_rcs_syncpoint)(struct anv_cmd_buffer *cmd_buffer,
 
    mi_builder_init(&b, cmd_buffer->device->info,
                    &cmd_buffer->companion_rcs_cmd_buffer->batch);
-   mi_store(&b, mi_mem32(xcs_wait_addr), mi_imm(0x1));
+   mi_store(&b, mi_mem64(xcs_wait_addr), mi_imm(0x1));
 #else
    UNREACHABLE("Not implemented");
 #endif
@@ -7952,7 +7997,7 @@ genX(write_trtt_entries)(struct anv_async_submit *submit,
       dw = anv_batch_emitn(batch, total_len, GENX(MI_STORE_DATA_IMM),
          .ForceWriteCompletionCheck = is_last_write,
          .StoreQword = true,
-         .Address = anv_address_from_u64(l3l2_binds[i].pte_addr),
+         .Address = anv_address_from_u64(batch->devinfo, l3l2_binds[i].pte_addr),
       );
       dw += 3;
       for (uint32_t j = 0; j < extra_writes + 1; j++) {
@@ -7987,7 +8032,7 @@ genX(write_trtt_entries)(struct anv_async_submit *submit,
       uint32_t *dw;
       dw = anv_batch_emitn(batch, total_len, GENX(MI_STORE_DATA_IMM),
          .ForceWriteCompletionCheck = is_last_write,
-         .Address = anv_address_from_u64(l1_binds[i].pte_addr),
+         .Address = anv_address_from_u64(batch->devinfo, l1_binds[i].pte_addr),
       );
       dw += 3;
       for (uint32_t j = 0; j < extra_writes + 1; j++) {
@@ -8054,8 +8099,39 @@ void genX(CmdWriteMarkerToMemoryAMD)(
     * 32-bit value.  MI_STORE_DATA_IMM is the only good way to do that,
     * and unfortunately it requires stalling.
     */
-   mi_store(&b, mi_mem32(anv_address_from_u64(pInfo->dstRange.address)),
+   mi_store(&b, mi_mem32(anv_address_from_u64(cmd_buffer->device->info,
+                                              pInfo->dstRange.address)),
                 mi_imm(pInfo->marker));
 
    trace_intel_end_write_buffer_marker(&cmd_buffer->trace);
+}
+
+void
+genX(batch_emit_semaphore_wait)(struct anv_batch *batch,
+                                struct anv_device *device,
+                                uint8_t compare_op,
+                                bool register_poll,
+                                uint64_t value,
+                                struct anv_address addr)
+{
+#if GFX_VERx10 >= 350
+   if (device->info->has_64bit_semaphore_token) {
+      anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT_64), sem) {
+         sem.CompareOperation = compare_op;
+         sem.RegisterPollMode = register_poll;
+         sem.__64bCompareDisable = register_poll;
+         sem.SemaphoreDataDword = value;
+         sem.SemaphoreAddress = addr;
+      }
+      return;
+   }
+#endif
+
+   anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT), sem) {
+      sem.CompareOperation = compare_op;
+      sem.WaitMode = PollingMode;
+      sem.RegisterPollMode = register_poll;
+      sem.SemaphoreDataDword = value;
+      sem.SemaphoreAddress = addr;
+   }
 }

@@ -25,6 +25,7 @@
 #include "tu_image.h"
 #include "tu_knl.h"
 #include "tu_perfetto.h"
+#include "tu_query_pool.h"
 #include "tu_scratch_ram.h"
 #include "tu_subsampled_image.h"
 #include "tu_tile_config.h"
@@ -1474,6 +1475,25 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
    return vsc->binning_possible && vsc->binning_useful;
 }
 
+/* An imageless framebuffer bounds its tiles by the layers of its attachment
+ * views, which can let them outgrow the LRZ padding of an image with more
+ * layers.
+ */
+static bool
+fdm_offset_tiles_exceed_lrz_padding(const struct tu_cmd_buffer *cmd)
+{
+   const VkExtent2D tile0 = cmd->state.tiling->tile0;
+
+   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
+      const struct tu_image_view *iview = cmd->state.attachments[i];
+      if (iview && (tile0.width > iview->image->max_tile_w_constraint_fdm ||
+                    tile0.height > iview->image->max_tile_h_constraint_fdm))
+         return true;
+   }
+
+   return false;
+}
+
 static bool
 use_sysmem_rendering(struct tu_cmd_buffer *cmd,
                      tu_autotune::rp_ctx_t *rp_ctx,
@@ -1487,6 +1507,11 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
    /* can't fit attachments into gmem */
    if (!cmd->state.tiling->possible) {
       cmd->state.rp.force_render_mode_reason = "Can't fit attachments into gmem";
+      return true;
+   }
+
+   if (cmd->state.pass->has_fdm && fdm_offset_tiles_exceed_lrz_padding(cmd)) {
+      cmd->state.rp.force_render_mode_reason = "Tiles exceed the FDM offset LRZ padding";
       return true;
    }
 
@@ -3861,7 +3886,9 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 
+   tu_occlusion_query_draws_begin<CHIP>(cmd, cs);
    tu_cs_emit_call(cs, &cmd->draw_cs);
+   tu_occlusion_query_draws_end<CHIP>(cmd, cs);
 
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_START_PRIMITIVE_CTRS);
@@ -4065,7 +4092,7 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
     */
    if (cmd->state.rp.read_only_input_attachments &&
        cmd->state.rp.input_attachment_read_barrier) {
-      tu_flush_for_access<CHIP>(&cmd->state.cache, TU_ACCESS_NONE,
+      tu_flush_for_access<CHIP>(cmd->device, &cmd->state.cache, TU_ACCESS_NONE,
                                 TU_ACCESS_UCHE_READ);
    }
 
@@ -4224,7 +4251,9 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
 
    trace_start_draw_ib_sysmem(&cmd->trace, &cmd->cs, cmd);
 
+   tu_occlusion_query_draws_begin<CHIP>(cmd, &cmd->cs);
    tu_cs_emit_call(&cmd->cs, &cmd->draw_cs);
+   tu_occlusion_query_draws_end<CHIP>(cmd, &cmd->cs);
 
    trace_end_draw_ib_sysmem(&cmd->trace, &cmd->cs);
 
@@ -4249,11 +4278,15 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
 
    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
 
+   tu_occlusion_query_render_begin<CHIP>(cmd_buffer);
+
    tu_autotune::rp_ctx_t rp_ctx = NULL;
    if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
    else
       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+
+   tu_occlusion_query_render_end<CHIP>(cmd_buffer);
 }
 
 static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
@@ -4608,6 +4641,8 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
       cmd_buffer->inherited_pipeline_statistics =
          pBeginInfo->pInheritanceInfo->pipelineStatistics;
+      cmd_buffer->inherited_occlusion_query =
+         pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
 
       cmd_buffer->state.occlusion_query_may_be_running =
          pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
@@ -5842,7 +5877,8 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 
 template <chip CHIP>
 void
-tu_flush_for_access(struct tu_cache_state *cache,
+tu_flush_for_access(struct tu_device *dev,
+                    struct tu_cache_state *cache,
                     enum tu_cmd_access_mask src_mask,
                     enum tu_cmd_access_mask dst_mask)
 {
@@ -5930,11 +5966,11 @@ tu_flush_for_access(struct tu_cache_state *cache,
    }
 
    if (dst_mask & TU_ACCESS_UCHE_READ_GMEM) {
-      /* On a7xx+, use SUBPASS_FENCE (SUBPASS_SLICE_FENCE on a8xx) which
-       * guarantees accesses for GMEM accesses through UCHE instead of
+      /* When available (A7XX gen2+), use SUBPASS_FENCE (SUBPASS_SLICE_FENCE on a8xx)
+       * which guarantees accesses for GMEM accesses through UCHE instead of
        * invalidating all of UCHE.
        */
-      if (CHIP >= A7XX) {
+      if (dev->physical_device->info->props.has_subpass_fence) {
          flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE_GMEM;
       } else {
          flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE;
@@ -6274,11 +6310,11 @@ vk2tu_single_stage(struct tu_device *dev,
     * does CP_WAIT_FOR_ME, so we don't include them here.
     *
     * Currently we read the draw predicate using CP_MEM_TO_MEM, which
-    * also implicitly does CP_WAIT_FOR_ME. However CP_DRAW_PRED_SET does *not*
+    * also implicitly does CP_WAIT_FOR_ME. However CP_SET_DRAW_PREDICATE does *not*
     * implicitly do CP_WAIT_FOR_ME, it seems to only wait for counters to
     * complete since it's written for DX11 where you can only predicate on the
     * result of a query object. So if we implement 64-bit comparisons in the
-    * future, or if CP_DRAW_PRED_SET grows the capability to do 32-bit
+    * future, or if CP_SET_DRAW_PREDICATE grows the capability to do 32-bit
     * comparisons, then this will have to be dealt with.
     */
    if (vk_stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT ||
@@ -6339,7 +6375,8 @@ vk2tu_dst_stage(struct tu_device *dev,
 
 template <chip CHIP>
 static void
-tu_flush_for_stage(struct tu_cache_state *cache,
+tu_flush_for_stage(struct tu_device *dev,
+                   struct tu_cache_state *cache,
                    enum tu_stage src_stage, enum tu_stage dst_stage,
                    bool by_region)
 {
@@ -6369,7 +6406,7 @@ tu_flush_for_stage(struct tu_cache_state *cache,
                cache->pending_flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
          }
       } else {
-         if (CHIP >= A7XX && by_region)
+         if (by_region && dev->physical_device->info->props.has_subpass_fence)
             cache->flush_bits |= TU_CMD_FLAG_SUBPASS_SLICE_FENCE;
          else
             cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
@@ -6673,7 +6710,9 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          case SR_NONE:
             assert(tu_cs_is_empty(&secondary->draw_cs));
             assert(tu_cs_is_empty(&secondary->draw_epilogue_cs));
+            TU_CALLX(cmd->device, tu_occlusion_query_execute_begin)(cmd, secondary);
             tu_cs_add_entries(&cmd->cs, &secondary->cs);
+            TU_CALLX(cmd->device, tu_occlusion_query_execute_end)(cmd, secondary);
             TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->cs, &cmd->trace, &secondary->trace);
             break;
 
@@ -6744,7 +6783,9 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                tu_reset_render_pass(cmd);
             }
 
+            TU_CALLX(cmd->device, tu_occlusion_query_execute_begin)(cmd, secondary);
             tu_cs_add_entries(&cmd->cs, &secondary->cs);
+            TU_CALLX(cmd->device, tu_occlusion_query_execute_end)(cmd, secondary);
 
             if (secondary->state.suspend_resume == SR_IN_CHAIN_AFTER_PRE_CHAIN ||
                 secondary->state.suspend_resume == SR_IN_CHAIN) {
@@ -6839,11 +6880,12 @@ tu_subpass_barrier(struct tu_cmd_buffer *cmd_buffer,
          dst_flags |= TU_ACCESS_UCHE_READ;
    }
 
-   tu_flush_for_access<CHIP>(cache, src_flags, dst_flags);
+   tu_flush_for_access<CHIP>(cmd_buffer->device, cache, src_flags, dst_flags);
 
    enum tu_stage src_stage = vk2tu_src_stage(cmd_buffer->device, src_stage_vk);
    enum tu_stage dst_stage = vk2tu_dst_stage(cmd_buffer->device, dst_stage_vk);
-   tu_flush_for_stage<CHIP>(cache, src_stage, dst_stage, !barrier->non_fb_local);
+   tu_flush_for_stage<CHIP>(cmd_buffer->device, cache, src_stage, dst_stage,
+                            !barrier->non_fb_local);
 }
 
 template <chip CHIP>
@@ -7218,10 +7260,10 @@ template <chip CHIP>
 static void
 tu_feedback_invalidate(struct tu_cmd_buffer *cmd)
 {
-   tu_flush_for_access<CHIP>(&cmd->state.renderpass_cache,
+   tu_flush_for_access<CHIP>(cmd->device, &cmd->state.renderpass_cache,
                              TU_ACCESS_BLIT_WRITE_GMEM,
                              TU_ACCESS_UCHE_READ_GMEM);
-   tu_flush_for_stage<CHIP>(&cmd->state.renderpass_cache,
+   tu_flush_for_stage<CHIP>(cmd->device, &cmd->state.renderpass_cache,
                             TU_STAGE_BR, TU_STAGE_BR, true);
 }
 
@@ -7362,7 +7404,8 @@ tu_emit_rendering_attachment_locations(struct tu_cmd_buffer *cmd)
     */
    if (cmd->device->physical_device->info->chip == 6) {
       struct tu_cache_state *cache = &cmd->state.renderpass_cache;
-      tu_flush_for_access<CHIP>(cache, TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
+      tu_flush_for_access<CHIP>(cmd->device, cache,
+                                TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
                                 TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
       cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
    }
@@ -8394,6 +8437,10 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    /* A630/A650 hangs with this combination of states. */
    if (CHIP == A6XX && zmode == A6XX_EARLY_Z_LATE_Z && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
        fs_kill_fragments)
+      zmode = A6XX_LATE_Z;
+
+   if (CHIP == A6XX && FD_QUIRK(cmd->device->physical_device->info, QCTDD05884411_stencil_toggle) &&
+       zmode == A6XX_EARLY_Z_LATE_Z && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && stencil_test_enable)
       zmode = A6XX_LATE_Z;
 
    if ((stencil_test_enable && depth_format == VK_FORMAT_S8_UINT) ||
@@ -9487,6 +9534,25 @@ tu_indirect_draw_max_count(uint32_t stride)
    return MAX2(max_fetch_size / stride, 1);
 }
 
+/* See indirect_multi_binning_quirk. Returns true if legacy packets must be used. */
+template <chip CHIP>
+static bool
+tu6_indirect_draw_quirk(struct tu_cmd_buffer *cmd, bool can_use_legacy)
+{
+   if (CHIP > A6XX || !cmd->device->physical_device->info->props.indirect_multi_binning_quirk)
+      return false;
+
+   if (cmd->state.rp.disable_gmem)
+      return false;
+
+   if (can_use_legacy && cmd->device->a6xx_use_legacy_indirect_draws && !vs_params_offset(cmd))
+      return true;
+
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "Indirect draw on a630_sqe firmware (CP_DRAW_INDIRECT_MULTI hang)";
+   return false;
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
@@ -9499,12 +9565,24 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, buf, _buffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
+   const bool legacy = tu6_indirect_draw_quirk<CHIP>(cmd, true);
    tu6_emit_empty_vs_params<CHIP>(cmd);
 
    if (cmd->device->physical_device->info->props.indirect_draw_wfm_quirk)
       draw_wfm(cmd);
 
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
+
+   if (legacy) {
+      uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
+      for (uint32_t i = 0; i < drawCount; i++) {
+         tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT, 3);
+         tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+         tu_cs_emit_qw(cs, indirect_va + (uint64_t) i * stride);
+      }
+      trace_end_draw(&cmd->rp_trace, cs);
+      return;
+   }
 
    const uint32_t dst_off = vs_params_offset(cmd);
    const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
@@ -9546,12 +9624,26 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, buf, _buffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
+   const bool legacy = tu6_indirect_draw_quirk<CHIP>(cmd, true);
    tu6_emit_empty_vs_params<CHIP>(cmd);
 
    if (cmd->device->physical_device->info->props.indirect_draw_wfm_quirk)
       draw_wfm(cmd);
 
    tu6_draw_common<CHIP>(cmd, cs, true, 0);
+
+   if (legacy) {
+      uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
+      for (uint32_t i = 0; i < drawCount; i++) {
+         tu_cs_emit_pkt7(cs, CP_DRAW_INDX_INDIRECT, 6);
+         tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+         tu_cs_emit_qw(cs, cmd->state.index_va);
+         tu_cs_emit(cs, cmd->state.max_index_count);
+         tu_cs_emit_qw(cs, indirect_va + (uint64_t) i * stride);
+      }
+      trace_end_draw(&cmd->rp_trace, cs);
+      return;
+   }
 
    const uint32_t dst_off = vs_params_offset(cmd);
    const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
@@ -9698,6 +9790,7 @@ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, count_buf, countBuffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
+   tu6_indirect_draw_quirk<CHIP>(cmd, false);
    tu6_emit_empty_vs_params<CHIP>(cmd);
 
    /* It turns out that the firmware we have for a650 only partially fixed the
@@ -9753,6 +9846,7 @@ tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, count_buf, countBuffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
+   tu6_indirect_draw_quirk<CHIP>(cmd, false);
    tu6_emit_empty_vs_params<CHIP>(cmd);
 
    draw_wfm(cmd);
@@ -10133,6 +10227,19 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
    }
 }
 
+/* num_groups is NULL when it is not known. */
+template <chip CHIP>
+static struct tu_reg_value
+tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, const uint32_t *num_groups)
+{
+   enum a6xx_threadsize thrsz = v->info.double_threadsize ? THREAD128 : THREAD64;
+   enum a6xx_threadsize thrsz_cs = dev->physical_device->info->props.supports_double_threadsize ? thrsz : THREAD128;
+   bool z_column_order = ir3_cs_z_column_order(v, v->local_size, num_groups);
+   unsigned tile_height = ir3_cs_wg_tile_height(v->local_size[1], z_column_order);
+   return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0), .threadsize = thrsz_cs,
+                         .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
+}
+
 template <chip CHIP>
 static void
 tu_dispatch(struct tu_cmd_buffer *cmd,
@@ -10200,6 +10307,11 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
    const uint16_t *local_size = shader->variant->local_size;
    const uint32_t *num_groups = info->blocks;
+
+   if (CHIP >= A7XX) {
+      bool num_groups_known = !info->indirect && !info->unaligned;
+      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, shader->variant, num_groups_known ? num_groups : NULL));
+   }
 
    if (info->unaligned) {
       assert(CHIP >= A7XX);
@@ -10796,13 +10908,14 @@ tu_barrier(struct tu_cmd_buffer *cmd,
    if (cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM))
       cmd->state.rp.input_attachment_read_barrier = true;
 
-   TU_CALLX(cmd->device, tu_flush_for_access)(cache, src_flags, dst_flags);
+   TU_CALLX(cmd->device, tu_flush_for_access)(cmd->device, cache, src_flags,
+                                              dst_flags);
 
    if (!no_sync) {
       enum tu_stage src_stage = vk2tu_src_stage(cmd->device, srcStage);
       enum tu_stage dst_stage = vk2tu_dst_stage(cmd->device, dstStage);
-      TU_CALLX(cmd->device, tu_flush_for_stage)(cache, src_stage, dst_stage,
-                                                by_region);
+      TU_CALLX(cmd->device, tu_flush_for_stage)(cmd->device, cache, src_stage,
+                                                dst_stage, by_region);
    }
 }
 
@@ -10933,18 +11046,18 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                              CP_COND_REG_EXEC_0_BR);
    }
-   tu_cs_emit_pkt7(cs, CP_DRAW_PRED_SET, 3);
-   tu_cs_emit(cs, CP_DRAW_PRED_SET_0_SRC(PRED_SRC_MEM) |
-                  CP_DRAW_PRED_SET_0_TEST(inv ? EQ_0_PASS : NE_0_PASS));
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_PREDICATE, 3);
+   tu_cs_emit(cs, CP_SET_DRAW_PREDICATE_0_SRC(PRED_SRC_MEM) |
+                  CP_SET_DRAW_PREDICATE_0_TEST(inv ? EQ_0_PASS : NE_0_PASS));
    tu_cs_emit_qw(cs, global_iova(cmd, predicate));
 
    if (CHIP >= A7XX) {
       tu_cond_exec_end(cs);
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                              CP_COND_REG_EXEC_0_BV);
-      tu_cs_emit_pkt7(cs, CP_DRAW_PRED_SET, 3);
-      tu_cs_emit(cs, CP_DRAW_PRED_SET_0_SRC(PRED_SRC_MEM) |
-                     CP_DRAW_PRED_SET_0_TEST(inv ? EQ_0_PASS : NE_0_PASS));
+      tu_cs_emit_pkt7(cs, CP_SET_DRAW_PREDICATE, 3);
+      tu_cs_emit(cs, CP_SET_DRAW_PREDICATE_0_SRC(PRED_SRC_MEM) |
+                     CP_SET_DRAW_PREDICATE_0_TEST(inv ? EQ_0_PASS : NE_0_PASS));
       tu_cs_emit_qw(cs, global_iova(cmd, bv_predicate));
       tu_cond_exec_end(cs);
    }
@@ -11009,7 +11122,8 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
     * Flush CCU in order to make the results of previous transfer
     * operation visible to CP.
     */
-   tu_flush_for_access<CHIP>(cache, TU_ACCESS_NONE, TU_ACCESS_SYSMEM_WRITE);
+   tu_flush_for_access<CHIP>(cmd->device, cache, TU_ACCESS_NONE,
+                             TU_ACCESS_SYSMEM_WRITE);
 
    /* Flags that only require a top-of-pipe event. DrawIndirect parameters are
     * read by the CP, so the draw indirect stage counts as top-of-pipe too.
@@ -11057,7 +11171,8 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    }
 
    /* Make sure the result of this write is visible to others. */
-   tu_flush_for_access<CHIP>(cache, TU_ACCESS_CP_WRITE, TU_ACCESS_NONE);
+   tu_flush_for_access<CHIP>(cmd->device, cache, TU_ACCESS_CP_WRITE,
+                             TU_ACCESS_NONE);
 }
 TU_GENX(tu_CmdWriteBufferMarker2AMD);
 
@@ -11083,6 +11198,7 @@ tu_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
 
    struct tu_cache_state *cache = &cmd->state.cache;
-   TU_CALLX(cmd->device, tu_flush_for_access)(cache, TU_ACCESS_CP_WRITE,
+   TU_CALLX(cmd->device, tu_flush_for_access)(cmd->device, cache,
+                                              TU_ACCESS_CP_WRITE,
                                               static_cast<enum tu_cmd_access_mask>(0));
 }

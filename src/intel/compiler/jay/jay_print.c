@@ -19,9 +19,9 @@
    })
 
 static const char *jay_file_str[JAY_FILE_LAST + 1] = {
-   [GPR] = "r",     [UGPR] = "u",      [FLAG] = "f",
-   [UFLAG] = "uf",  [J_ADDRESS] = "a", [ACCUM] = "acc",
-   [J_ARF] = "arf", [MEM] = "m",       [TEST_FILE] = "t",
+   [GPR] = "r",       [UGPR] = "u",      [FLAG] = "f",   [UFLAG] = "uf",
+   [J_ADDRESS] = "a", [ACCUM] = "acc",   [GATHER] = "s", [J_ARF] = "arf",
+   [MEM] = "m",       [TEST_FILE] = "t",
 };
 
 static const char *jay_base_types[] = { [JAY_TYPE_U] = "u",
@@ -254,6 +254,7 @@ jay_print_block(FILE *fp, jay_function *func, jay_block *block)
            block->uniform ? " [uniform]" : "",
            block->loop_header          ? " [loop header]" :
            block->physical_loop_header ? " [physical loop header]" :
+           block->eot_halt_target      ? " [eot halt target]" :
                                          "",
            block->weight);
    bool first = true;

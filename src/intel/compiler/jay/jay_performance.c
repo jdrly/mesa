@@ -198,6 +198,34 @@ jay_send_src_latency(jay_shader *s, jay_inst *I)
           gen_message_ex_desc_ex_mlen(s->devinfo, jay_send_ex_desc_imm(I));
 }
 
+static bool
+is_packed_16(const jay_shader *s, enum jay_type type, jay_def x)
+{
+   return jay_type_size_bits(type) == 16 &&
+          (x.file == UGPR ||
+           (x.file == GPR &&
+            (!s->post_ra || jay_def_stride(s, x) == JAY_STRIDE_2)));
+}
+
+/*
+ * Check for a "fast" packed 16-bit instruction. Corresponds to
+ * isFastHFInstruction in IGC: all operands are packed half-float GRFs.
+ *
+ * It turns out, at least on Xe2, that packed 16-bit math is also double
+ * throughput as unpacked. So we need our condition to be more general.
+ */
+static bool
+is_fast_16_instruction(const jay_shader *shader, const jay_inst *I)
+{
+   for (unsigned s = 0; s < jay_num_isa_srcs(I); ++s) {
+      if (!is_packed_16(shader, jay_src_type(I, s), I->src[s])) {
+         return false;
+      }
+   }
+
+   return is_packed_16(shader, I->type, I->dst);
+}
+
 static unsigned
 jay_occupancy(jay_shader *s, jay_inst *I)
 {
@@ -211,8 +239,10 @@ jay_occupancy(jay_shader *s, jay_inst *I)
 
    if (I->op == JAY_OPCODE_MATH)
       return LAT(lat, oc_math) * scale;
-   if (false /* TODO: isFastHFInstruction */) {
+   if (is_fast_16_instruction(s, I)) {
       scale = (exec_size <= native * 2) ? 1 : 2;
+   } else if (I->op == JAY_OPCODE_MOV_INDIRECT) {
+      scale = exec_size;
    } else if (I->op == JAY_OPCODE_SHUFFLE) {
       /* TODO: This isn't quite right because macro stuff */
       scale = exec_size;
@@ -226,11 +256,33 @@ jay_occupancy(jay_shader *s, jay_inst *I)
 gen_pipe
 jay_inst_exec_pipe(const struct intel_device_info *devinfo, jay_inst *I)
 {
-   return jay_inst_is_unordered(devinfo, I) ? GEN_PIPE_NONE :
-          I->op == JAY_OPCODE_MATH          ? GEN_PIPE_MATH :
-          I->type == JAY_TYPE_F64           ? GEN_PIPE_LONG :
-          jay_type_is_any_float(I->type)    ? GEN_PIPE_FLOAT :
-                                              GEN_PIPE_INT;
+   if (jay_inst_is_unordered(devinfo, I))
+      return GEN_PIPE_NONE;
+
+   if (I->op == JAY_OPCODE_MATH)
+      return GEN_PIPE_MATH;
+
+   /* On Xe3P, type-converting MOVs (CVT) with a float/bfloat destination
+    * (size <= 32 bits) and a different source type execute on the Int pipe.
+    * See BSpec #56701.
+    */
+   if (devinfo->verx10 >= 350 &&
+       I->op == JAY_OPCODE_CVT &&
+       jay_type_is_any_float(I->type) &&
+       jay_type_size_bits(I->type) <= 32 &&
+       jay_cvt_src_type(I) != I->type)
+      return GEN_PIPE_INT;
+
+   if (I->type == JAY_TYPE_F64)
+      return GEN_PIPE_LONG;
+
+   if (jay_type_is_any_float(I->type))
+      return GEN_PIPE_FLOAT;
+
+   if (I->dst.file == GATHER)
+      return GEN_PIPE_SCALAR;
+
+   return GEN_PIPE_INT;
 }
 
 /**
@@ -254,6 +306,8 @@ jay_inferred_sync_pipe(const struct intel_device_info *devinfo,
        * platforms where they are unordered as they may not be allowed.
        */
       return devinfo->has_64bit_float ? GEN_PIPE_LONG : GEN_PIPE_NONE;
+   } else if (I->dst.file == GATHER) {
+      return GEN_PIPE_SCALAR;
    } else {
       return jay_type_is_any_float(type) ? GEN_PIPE_FLOAT : GEN_PIPE_INT;
    }

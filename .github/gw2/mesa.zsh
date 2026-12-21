@@ -1,5 +1,5 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#339): build KosmicKrisp as Mach9 v0.7.0's bin/build-mesa.sh built the
+# gw2 (jdrly/gw2-on-mac#339): build KosmicKrisp as Mach9 v0.8.1's bin/build-mesa.sh built the
 # engine's, on GitHub's runner. Only the Vulkan driver is built, out of a tree configured with
 # Mach9's options for the whole stack (Zink and EGL too), so every object the driver links is
 # compiled as the engine's was. Nothing here runs on my Mac or anywhere but the runner.

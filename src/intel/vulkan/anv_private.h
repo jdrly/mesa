@@ -565,9 +565,9 @@ struct anv_address {
 #define ANV_NULL_ADDRESS ((struct anv_address) { 0 })
 
 static inline struct anv_address
-anv_address_from_u64(uint64_t addr_u64)
+anv_address_from_u64(const struct intel_device_info *devinfo, uint64_t addr_u64)
 {
-   assert(addr_u64 == intel_canonical_address(addr_u64));
+   assert(addr_u64 == intel_canonical_address(devinfo, addr_u64));
    return (struct anv_address) {
       .bo = NULL,
       .offset = addr_u64,
@@ -603,17 +603,20 @@ anv_address_is_null(struct anv_address addr)
 }
 
 static inline uint64_t
-anv_address_physical(struct anv_address addr)
+anv_address_physical(const struct intel_device_info *devinfo,
+                     struct anv_address addr)
 {
    uint64_t address = (addr.bo ? addr.bo->offset : 0ull) + addr.offset;
-   return intel_canonical_address(address);
+   return intel_canonical_address(devinfo, address);
 }
 
 static inline bool
-anv_address_equals(struct anv_address addr1,
+anv_address_equals(const struct intel_device_info *devinfo,
+                   struct anv_address addr1,
                    struct anv_address addr2)
 {
-   return anv_address_physical(addr1) == anv_address_physical(addr2);
+   return anv_address_physical(devinfo, addr1) ==
+          anv_address_physical(devinfo, addr2);
 }
 
 static inline struct u_trace_address
@@ -633,16 +636,18 @@ anv_address_add(struct anv_address addr, uint64_t offset)
 }
 
 static inline struct anv_address
-anv_address_align_down(struct anv_address addr, uint64_t alignment)
+anv_address_align_down(const struct intel_device_info *devinfo,
+                       struct anv_address addr, uint64_t alignment)
 {
-   addr.offset -= (int64_t)(anv_address_physical(addr) & (alignment - 1));
+   addr.offset -= (int64_t)(anv_address_physical(devinfo, addr) & (alignment - 1));
    return addr;
 }
 
 static inline struct anv_address
-anv_address_align(struct anv_address addr, uint64_t alignment)
+anv_address_align(const struct intel_device_info *devinfo,
+                  struct anv_address addr, uint64_t alignment)
 {
-   addr.offset += (int64_t)(-anv_address_physical(addr) & (alignment - 1));
+   addr.offset += (int64_t)(-anv_address_physical(devinfo, addr) & (alignment - 1));
    return addr;
 }
 
@@ -2695,12 +2700,7 @@ struct anv_device {
 
     /** Memory pool for batch buffers */
     struct anv_bo_pool                          batch_bo_pool;
-    /** Memory pool for utrace timestamp buffers */
-    struct anv_bo_pool                          utrace_bo_pool;
-    /**
-     * Size of the timestamp captured for utrace.
-     */
-    uint32_t                                     utrace_timestamp_size;
+
     /** Memory pool for BVH build buffers */
     struct anv_bo_pool                          bvh_bo_pool;
 
@@ -2757,6 +2757,16 @@ struct anv_device {
        struct blorp_context                     context;
        struct anv_state                         dynamic_states[BLORP_DYNAMIC_STATE_COUNT];
     }                                           blorp;
+
+    struct {
+       /** Memory pool for utrace timestamp buffers */
+       struct anv_bo_pool                       bo_pool;
+       /**
+        * Size of the timestamp captured for utrace.
+        */
+       uint32_t                                 timestamp_size;
+       struct blorp_context                     blorp_context;
+    }                                           utrace;
 
     struct anv_state                            border_colors;
 
@@ -3307,6 +3317,7 @@ struct anv_batch_bo {
 };
 
 struct anv_batch {
+   const struct intel_device_info *             devinfo;
    const VkAllocationCallbacks *                alloc;
 
    /**
@@ -3396,13 +3407,14 @@ static inline uint64_t
 _anv_combine_address(struct anv_batch *batch, void *location,
                      const struct anv_address address, uint32_t delta)
 {
+   assert(batch);
+
    if (address.bo == NULL)
       return address.offset + delta;
 
-   if (batch)
-      anv_reloc_list_add_bo(batch->relocs, address.bo);
+   anv_reloc_list_add_bo(batch->relocs, address.bo);
 
-   return anv_address_physical(anv_address_add(address, delta));
+   return anv_address_physical(batch->devinfo, anv_address_add(address, delta));
 }
 
 #define __gen_address_type struct anv_address
@@ -4458,7 +4470,8 @@ anv_merge_vb_cache_range(struct anv_vb_cache_range *dirty,
 
 /* Check whether we need to apply the Gfx8-9 vertex buffer workaround*/
 static inline bool
-anv_gfx8_9_vb_cache_range_needs_workaround(struct anv_vb_cache_range *bound,
+anv_gfx8_9_vb_cache_range_needs_workaround(const struct intel_device_info *devinfo,
+                                           struct anv_vb_cache_range *bound,
                                            struct anv_vb_cache_range *dirty,
                                            struct anv_address vb_address,
                                            uint32_t vb_size)
@@ -4469,7 +4482,8 @@ anv_gfx8_9_vb_cache_range_needs_workaround(struct anv_vb_cache_range *bound,
       return false;
    }
 
-   bound->start = intel_48b_address(anv_address_physical(vb_address));
+   bound->start = intel_uncanonical_address(devinfo,
+                                            anv_address_physical(devinfo, vb_address));
    bound->end = bound->start + vb_size;
    assert(bound->end > bound->start); /* No overflow */
 
@@ -4639,11 +4653,14 @@ struct anv_cmd_graphics_state {
     */
    struct anv_vertex_binding vertex_bindings[HW_MAX_VBS];
    bool                      xfb_enabled;
+   bool                      xfb_bindings_emitted;
    struct anv_xfb_binding    xfb_bindings[MAX_XFB_BUFFERS];
 
 
    anv_cmd_dirty_mask_t dirty;
+   anv_cmd_dirty_mask_t emitted;
    uint32_t vb_dirty;
+   uint32_t vb_emitted;
 
    struct anv_vb_cache_range ib_bound_range;
    struct anv_vb_cache_range ib_dirty_range;
@@ -4731,6 +4748,7 @@ struct anv_cmd_compute_state {
    bool pipeline_dirty;
 
    uint32_t scratch_size;
+   bool cfe_state_emitted;
 
    uint8_t pixel_async_compute_thread_limit;
    uint8_t z_pass_async_compute_thread_limit;
@@ -4928,6 +4946,11 @@ struct anv_cmd_state {
     * to genX(cmd_buffer_update_color_aux_op).
     */
    enum anv_color_aux_op_class                  color_aux_op;
+
+   /**
+    * Whether RHWO optimization is set (on or off for Wa_1508744258 and Wa_14024015672).
+    */
+   bool                                         rhwo_optimization_set;
 
    /**
     * Whether RHWO optimization is enabled (Wa_1508744258 and Wa_14024015672).
@@ -5620,6 +5643,14 @@ anv_gfx_has_stage(const struct anv_cmd_graphics_state *gfx,
                   mesa_shader_stage stage)
 {
    return (gfx->active_stages & mesa_to_vk_shader_stage(stage)) != 0;
+}
+
+/* Whether the currently bound gfx pipeline uses streamout output */
+static inline bool
+anv_gfx_uses_streamout(const struct anv_cmd_graphics_state *gfx)
+{
+   return gfx->active_stages != 0 &&
+          gfx->shaders[gfx->streamout_stage]->xfb_info != NULL;
 }
 
 static inline bool
@@ -6335,7 +6366,7 @@ anv_address_allows_aux_map(const struct anv_device *device,
     * into on the BO, but we don't have that information here. As a heuristic,
     * rely on the BO offset instead.
     */
-   if (anv_address_physical(addr) %
+   if (anv_address_physical(device->info, addr) %
        intel_aux_map_get_alignment(device->aux_map_ctx) != 0)
       return false;
 
@@ -6508,18 +6539,10 @@ anv_cmd_buffer_update_addr(struct anv_cmd_buffer *cmd_buffer,
                            VkDeviceSize dataSize,
                            const void* pData);
 void
-anv_cmd_write_buffer_cp(VkCommandBuffer cmd_buffer,
-                        VkDeviceAddress dstAddr,
-                        void *data,
-                        uint32_t size);
-void
 anv_cmd_dispatch_unaligned(VkCommandBuffer cmd_buffer,
                            uint32_t invocations_x,
                            uint32_t invocations_y,
                            uint32_t invocations_z);
-
-void
-anv_cmd_flush_buffer_write_cp(VkCommandBuffer cmd_buffer);
 
 VkResult
 anv_cmd_buffer_ensure_rcs_companion(struct anv_cmd_buffer *cmd_buffer);
@@ -7799,14 +7822,16 @@ vk_device_memory_report_emit( \
    (_state).alloc_size == 0 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS, \
    /* is_alloc */ true, /* is_import */ false, \
    (_state).alloc_size == 0 ? 0 : \
-   anv_address_physical(anv_state_pool_state_address((_pool), (_state))), \
+   anv_address_physical((_pool)->block_pool.device->info, \
+                        anv_state_pool_state_address((_pool), (_state))), \
    (_state).alloc_size, \
    (_obj)->type, vk_object_to_u64_handle(_obj), 0)
 
 #define ANV_DMR_SP_FREE(_obj, _pool, _state) \
 vk_device_memory_report_emit( \
    (_obj)->device, VK_SUCCESS, /* is_alloc */ false, /* is_import */ false, \
-   anv_address_physical(anv_state_pool_state_address((_pool), (_state))), \
+   anv_address_physical((_pool)->block_pool.device->info, \
+                        anv_state_pool_state_address((_pool), (_state))), \
    (_state).alloc_size, \
    (_obj)->type, vk_object_to_u64_handle(_obj), 0)
 

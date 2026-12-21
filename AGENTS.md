@@ -3,7 +3,7 @@
 This is my fork of Mesa for one game, Guild Wars 2, on my Apple Silicon Mac. The game runs in
 Mach9's arm64 Wine engine, whose Vulkan driver is KosmicKrisp, Mesa's driver on Metal. My app
 GW2 on Mac (jdrly/gw2-on-mac) puts my build of `libvulkan_kosmickrisp.dylib` into that engine in
-place of its own. The fork starts from athei/mesa at `9931d345cf3`, the commit Mach9 v0.7.0's
+place of its own. The fork starts from athei/mesa at `ec4684d4786`, the commit Mach9 v0.8.1's
 KosmicKrisp was built from, and carries my changes for that engine on top.
 
 Its patches are written with AI. That is allowed here and nowhere upstream.

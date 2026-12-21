@@ -63,6 +63,11 @@ struct fd_dev_info {
    /* The maximum number of simultaneous waves per core. */
    uint32_t max_waves;
 
+   /* The maximum number of waves of threadsize_base in one workgroup, the
+    * limit exposed through the API.
+    */
+   uint32_t max_wg_waves;
+
    /* Local Memory (i.e. shared memory in GL/Vulkan) and compute shader
     * const registers, as well as other things not relevant here, share the
     * same storage space, called the Local Buffer or LB. This is the size of
@@ -164,6 +169,37 @@ struct fd_dev_info {
        * Latest known broken FW version: 016ee207 (linux-firmware)
        */
       bool predicated_binning_quirk;
+
+      /* The a630_sqe firmware (all a6xx gen1 and gen2 GPUs except a620 and
+       * a702) can hang in a GMEM render pass when CP_DRAW_INDIRECT_MULTI has
+       * a draw with zero vertices (or indices) and one or more instances.
+       *
+       * Firmware logic for each draw of CP_DRAW_INDIRECT_MULTI:
+       *
+       *    if (instance_count == 0)
+       *       continue;
+       *    if (mode == BINNING || (mode == GMEM && !use_visibility)) {
+       *       if (vertex_count == 0)
+       *          continue;
+       *    }
+       *    if (mode == GMEM && use_visibility) {
+       *       draw_idx++;
+       *       if (!visible_in_bin(vis_stream, draw_idx))
+       *          continue;
+       *    }
+       *    execute draw;
+       *
+       * In the binning pass the empty draw is skipped, so it gets no entry in
+       * the visibility stream. In the rendering pass with visibility, the
+       * vertex count is not checked, so the empty draw increments draw_idx.
+       * After that, draw_idx and the visibility stream do not match, and the
+       * next visible draw hangs the GPU.
+       *
+       * The legacy CP_DRAW_INDIRECT and CP_DRAW_INDX_INDIRECT packets do not
+       * have this bug, but they cannot do multi-draw or indirect count, and
+       * copying the draw params for them is slow.
+       */
+      bool indirect_multi_binning_quirk;
 
       /* On some GPUs, the depth test needs to be enabled when the
        * depth bounds test is enabled and the depth attachment uses UBWC.
@@ -543,8 +579,24 @@ struct fd_dev_info {
        */
       bool has_resbase;
 
+      /* Whether GRAS_QUALITY_BUFFER_INFO.TILE_MODE exists (a740+). Without it
+       * the fragment shading rate attachment is always read as linear.
+       */
+      bool has_fsr_attachment_tile_mode;
+
+      /* Whether SUBPASS_FENCE can be used as a lighter-weight GMEM-only
+       * UCHE invalidate and slice-local wait for by-region barriers.
+       */
+      bool has_subpass_fence;
+
       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
       bool subpass_fence_cleans_resolve;
+
+      /* Whether SP_PS_CNTL_1.WAVE_PAIR_MODE can dispatch FS wave pairs two
+       * at a time (A8XX_WAVE_PAIR_ENABLE). The two pairs get registers
+       * together.
+       */
+      bool has_fs_wave_pair_mode;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name
@@ -552,10 +604,19 @@ struct fd_dev_info {
       /* Set RB_DBG_ECO_CNTL b24 for 2d blits
        */
       bool QCTDD04536579 : 1;
+      /* Two back-to-back draws in EARLY_Z_LATE_Z mode with D32_SFLOAT_S8_UINT
+       * depth/stencil, which differ in whether stencil test is enabled, may
+       * hang the GPU.
+       */
+      bool QCTDD05884411_stencil_toggle : 1;
       /* movs performs half->full conversion if src_type is half, regardless
        * of dst_type
        */
       bool QCTDD06363318_movs_half : 1;
+      /* alias.tex gives wrong results when a tex instruction has a half and
+       * a full alias register with the same number, e.g. hr40.x and r40.x.
+       */
+      bool QCTDD07824087_alias_fp_hp : 1;
       /* On a7xx gen1/gen2, when the FS varyings in VPC take an odd number of
        * vec4 slots (+ some conditions about number of contexts and visible
        * prims that are impossible to detect), VPC_PS_CNTL::NUMNONPOSVAR has to
@@ -595,10 +656,26 @@ struct fd_dev_info {
       bool QCTDD10982019_double_pvtmem_size : 1;
       /* On a7xx alias.tex may hang when in between mova and (ul). */
       bool QCTDD11147232_alias_mova : 1;
+      /* When ldc.k writes in an early preamble reach c256 or beyond, the
+       * consts of a draw may be lost. A (sy)nop before shpe is needed,
+       * the (sy) on shpe itself isn't enough. Applies to all stages.
+       */
+      bool QCTDD11168486_ep_ldc_k_sync : 1;
       /* On some HW alias.tex may hang when predicated (i.e. between
        * predt/predf and prede).
        */
       bool QCTDD11183148_alias_pred : 1;
+      /* On A830 indexed draws with a lot of degenerate primitives (triangles or
+       * lines where two indices are equal) can cause a GPC fault: it happens
+       * once about 32768 of such primitives are processed without the
+       * WFI in between, while earlier draws are still being
+       * rasterized and no visibility stream is used. The count accumulates
+       * over draws and instances, and indirect draws are affected too.
+       *
+       * The fault happens only when HW itself discards such primitives early.
+       * The workaround is needed only with KGSL.
+       */
+      bool QCTDD11454083_indexed_draw_degenerate_prims : 1;
       /* Whether r8g8 UBWC fast-clear work correctly. */
       bool QCTDD12766770_r8g8_fc_alignment : 1;
       /* When there is a main shader with single ALU instruction

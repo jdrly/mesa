@@ -118,8 +118,6 @@ struct ac_compiler_info {
    uint32_t wave64_vgpr_alloc_granularity;
    uint32_t wave64_vgpr_encode_granularity;
 
-   uint32_t lds_size_per_workgroup;
-
    uint32_t hs_offchip_workgroup_dw_size;
 
    /* Flags */
@@ -231,8 +229,7 @@ struct ac_compiler_info {
    /* GFX6-GFX12, except GFX9: SMEM loads on NULL PRT page don't work. */
    uint32_t has_smem_with_null_prt_bug : 1;
    uint32_t has_desc_resource_level : 1;
-
-   uint32_t reserved : 1;
+   uint32_t has_vrs_ds_export_bug : 1;
 };
 
 struct radeon_info {
@@ -355,6 +352,7 @@ struct radeon_info {
    uint64_t high_va_offset;
    uint64_t high_va_max;
    uint64_t virtual_address_max;
+   uint64_t sparse_va_size;
    uint64_t virtual_address_alignment;
    bool has_l2_uncached;
    bool r600_has_virtual_memory;
@@ -423,7 +421,7 @@ struct radeon_info {
    bool has_trap_handler_support;
    bool kernel_has_modifiers;
    uint32_t userq_ip_mask; /* AMD_IP_* bits */
-   uint8_t address_prt_wa_control_bit;
+   uint32_t address_prt_wa_control_bit;
 
    struct ac_compiler_info compiler_info;
 
@@ -446,6 +444,7 @@ struct radeon_info {
    uint32_t attribute_ring_size_per_se;   /* GFX11+ */
    uint32_t pos_ring_size_per_se;         /* GFX12+ */
    uint32_t prim_ring_size_per_se;        /* GFX12+ */
+   uint32_t pos_prim_ring_unit_size;      /* GFX12+ */
    uint32_t pos_ring_offset;              /* GFX12+ */
    uint32_t prim_ring_offset;             /* GFX12+ */
    uint32_t total_attribute_pos_prim_ring_size; /* GFX11+ */
@@ -534,8 +533,7 @@ void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_confi
 void ac_get_harvested_configs(const struct radeon_info *info, unsigned raster_config,
                               unsigned *cik_raster_config_1_p, unsigned *raster_config_se);
 unsigned ac_get_compute_resource_limits(const struct radeon_info *info,
-                                        unsigned waves_per_workgroup, unsigned max_waves_per_sh,
-                                        unsigned workgroups_per_cu);
+                                        unsigned waves_per_workgroup, unsigned max_waves_per_sh);
 
 /* Task rings BO layout information.
  * This BO is shared between GFX and ACE queues so that the ACE and GFX

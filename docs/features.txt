@@ -326,7 +326,7 @@ Khronos, ARB, and OES extensions that are not part of any OpenGL or OpenGL ES ve
   GL_EXT_clear_texture                                  DONE (all drivers)
   GL_EXT_color_buffer_half_float                        DONE (freedreno, iris, llvmpipe, nv50, nvc0, radeonsi, virgl, zink, crocus, asahi, v3d, panfrost)
   GL_EXT_conservative_depth                             DONE (all drivers that support GLES 3.0+)
-  GL_EXT_demote_to_helper_invocation                    DONE (crocus, freedreno/a5xx+, iris, nvc0, radeonsi, zink)
+  GL_EXT_demote_to_helper_invocation                    DONE (crocus, freedreno/a5xx+, iris, nvc0, radeonsi, v3d, zink)
   GL_EXT_depth_bounds_test                              DONE (freedreno/a6xx, nv50, nvc0, radeonsi, softpipe, zink, iris/gen12+)
   GL_EXT_memory_object                                  DONE (freedreno, radeonsi, llvmpipe, zink, d3d12, iris, crocus/gen7+)
   GL_EXT_memory_object_fd                               DONE (freedreno, radeonsi, llvmpipe, zink, iris, crocus/gen7+)
@@ -348,7 +348,7 @@ Khronos, ARB, and OES extensions that are not part of any OpenGL or OpenGL ES ve
   GL_EXT_texture_sRGB_R8                                DONE (all drivers that support GLES 3.0+)
   GL_EXT_texture_shadow_lod                             DONE (asahi, crocus/gen6+, iris, llvmpipe, nvc0, radeonsi, r600/evergreen+, v3d, virgl)
   GL_EXT_texture_view                                   DONE (all drivers that support GL_OES_texture_view)
-  GL_EXT_YUV_target                                     DONE (freedreno/a6xx+)
+  GL_EXT_YUV_target                                     DONE (freedreno/a6xx+, panfrost/v9+)
   GL_KHR_blend_equation_advanced_coherent               DONE (freedreno/a5xx+, llvmpipe, panfrost, zink, asahi, iris/gen9+, v3d)
   GL_KHR_robust_buffer_access_behavior                  DONE (panfrost, llvmpipe, virgl)
   GL_KHR_shader_subgroup                                DONE (radeonsi, zink, asahi, iris/gen9+)
@@ -466,7 +466,7 @@ Vulkan 1.1 -- all DONE: anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, vn
   VK_KHR_sampler_ycbcr_conversion                       DONE (anv, hasvk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
   VK_KHR_shader_draw_parameters                         DONE (anv, dzn, hasvk, lvp, nvk, panvk, pvr, radv, tu, vn)
   VK_KHR_storage_buffer_storage_class                   DONE (anv, dzn, hasvk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
-  VK_KHR_variable_pointers                              DONE (anv, hasvk, lvp, nvk, panvk, radv, tu, v3dv, vn)
+  VK_KHR_variable_pointers                              DONE (anv, dzn, hasvk, lvp, nvk, panvk, radv, tu, v3dv, vn)
 
 Vulkan 1.2 -- all DONE: anv, hk, nvk, panvk, pvr, tu, vn
 
@@ -670,7 +670,7 @@ Khronos extensions that are not part of any Vulkan version:
   VK_EXT_line_rasterization                             DONE (anv, hasvk, hk, kk, nvk, panvk, pvr, lvp, radv, tu, v3dv, vn)
   VK_EXT_load_store_op_none                             DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
   VK_EXT_map_memory_placed                              DONE (anv, hk, kk, nvk, panvk, pvr, radv, tu, vn)
-  VK_EXT_memory_budget                                  DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, radv, tu, v3dv, vn)
+  VK_EXT_memory_budget                                  DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
   VK_EXT_memory_priority                                DONE (lvp, radv)
   VK_EXT_mesh_shader                                    DONE (anv/gfx12.5+, lvp, nvk, radv, vn)
   VK_EXT_metal_surface                                  DONE (kk, lvp)
@@ -697,6 +697,7 @@ Khronos extensions that are not part of any Vulkan version:
   VK_EXT_sample_locations                               DONE (anv, hasvk, hk, kk, lvp, nvk, radv, tu/a650+, vn)
   VK_EXT_shader_atomic_float                            DONE (anv, hasvk, kk, lvp, nvk, panvk, radv, tu, vn)
   VK_EXT_shader_atomic_float2                           DONE (anv, lvp, radv, vn)
+  VK_EXT_shader_early_and_late_fragment_tests           DONE (radv)
   VK_EXT_shader_float8                                  DONE (radv/gfx12+, vn)
   VK_EXT_shader_image_atomic_int64                      DONE (anv, lvp, nvk, panvk/v9+, radv, tu/a740+, vn)
   VK_EXT_shader_module_identifier                       DONE (anv, hasvk, hk, nvk, panvk, radv, tu, v3dv)
@@ -899,13 +900,13 @@ Rusticl extensions:
   cl_khr_egl_image                                      not started
   cl_khr_expect_assume                                  in progress (hints are ignored)
   cl_khr_extended_async_copies                          not started
-  cl_khr_external_memory                                DONE (iris, radeonsi, zink)
-  cl_khr_external_memory_dma_buf                        DONE (iris, radeonsi, zink)
-  cl_khr_external_memory_opaque_fd                      DONE (iris, radeonsi, zink)
+  cl_khr_external_memory                                DONE (freedreno, iris, radeonsi, zink)
+  cl_khr_external_memory_dma_buf                        DONE (freedreno, iris, radeonsi, zink)
+  cl_khr_external_memory_opaque_fd                      DONE (freedreno, iris, radeonsi, zink)
   cl_khr_external_memory_win32                          not started
-  cl_khr_external_semaphore                             DONE (asahi, iris, radeonsi, zink)
+  cl_khr_external_semaphore                             DONE (asahi, freedreno, iris, radeonsi, zink)
   cl_khr_external_semaphore_opaque_fd                   not started
-  cl_khr_external_semaphore_sync_fd                     DONE (asahi, iris, radeonsi, zink)
+  cl_khr_external_semaphore_sync_fd                     DONE (asahi, freedreno, iris, radeonsi, zink)
   cl_khr_external_semaphore_win32                       not started
   cl_khr_fp16                                           DONE (asahi, freedreno, llvmpipe, panfrost, radeonsi, zink)
   cl_khr_gl_depth_images                                not started
@@ -921,7 +922,7 @@ Rusticl extensions:
   cl_khr_mipmap_image_writes                            not started
   cl_khr_pci_bus_info                                   DONE (iris, nvc0, radeonsi, zink)
   cl_khr_priority_hints                                 DONE (asahi, freedreno, iris, panfrost, radeonsi)
-  cl_khr_semaphore                                      DONE (asahi, iris, radeonsi, zink)
+  cl_khr_semaphore                                      DONE (asahi, freedreno, iris, radeonsi, zink)
   cl_khr_spirv_extended_debug_info                      not started
   cl_khr_spirv_linkonce_odr                             DONE
   cl_khr_spirv_no_integer_wrap_decoration               DONE
@@ -935,7 +936,7 @@ Rusticl extensions:
   cl_khr_terminate_context                              not started
   cl_khr_throttle_hints                                 not started
   cl_khr_work_group_uniform_arithmetic                  not started
-  cl_ext_buffer_device_address                          DONE (iris, llvmpipe, radeonsi, zink)
+  cl_ext_buffer_device_address                          DONE (asahi, iris, llvmpipe, radeonsi, zink)
   cl_ext_cxx_for_opencl                                 not started
   cl_ext_device_fission                                 not started
   cl_ext_float_atomics                                  in progress

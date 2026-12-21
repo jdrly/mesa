@@ -1560,6 +1560,9 @@ get_properties(const struct anv_physical_device *pdevice,
 
    const bool has_sparse_or_fake = pdevice->sparse_type != ANV_SPARSE_TYPE_NOT_SUPPORTED;
    const bool sparse_uses_trtt = pdevice->sparse_type == ANV_SPARSE_TYPE_TRTT;
+   const bool sparse_has_non_resident_strict = has_sparse_or_fake &&
+      (pdevice->info.has_lsc || pdevice->sparse_type == ANV_SPARSE_TYPE_FAKE ||
+       pdevice->drirc.features.force_non_resident_strict);
 
    uint64_t sparse_addr_space_size =
       !has_sparse_or_fake ? 0 :
@@ -1721,7 +1724,7 @@ get_properties(const struct anv_physical_device *pdevice,
                                                         pdevice->info.ver < 20,
       .sparseResidencyStandard3DBlockShape = has_sparse_or_fake,
       .sparseResidencyAlignedMipSize = false,
-      .sparseResidencyNonResidentStrict = has_sparse_or_fake,
+      .sparseResidencyNonResidentStrict = sparse_has_non_resident_strict,
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -3747,18 +3750,21 @@ anv_fill_cooperative_matrix_prop(struct __vk_outarray *base, unsigned exec_size,
 {
    vk_outarray(VkCooperativeMatrixPropertiesKHR) *out = (void *)base;
 
-   vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, out, p)
-   {
-      *p = (struct VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-                                                     .MSize = 8,
-                                                     .NSize = exec_size,
-                                                     .KSize = 8 * ops_per_chan,
-                                                     .AType = a_type,
-                                                     .BType = b_type,
-                                                     .CType = c_type,
-                                                     .ResultType = r_type,
-                                                     .saturatingAccumulation = saturate,
-                                                     .scope = VK_SCOPE_SUBGROUP_KHR};
+   /* The native shape has 8 rows.  16 rows are split in two by NIR. */
+   for (unsigned m = 8; m <= 16; m += 8) {
+      vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, out, p)
+      {
+         *p = (struct VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                                                        .MSize = m,
+                                                        .NSize = exec_size,
+                                                        .KSize = 8 * ops_per_chan,
+                                                        .AType = a_type,
+                                                        .BType = b_type,
+                                                        .CType = c_type,
+                                                        .ResultType = r_type,
+                                                        .saturatingAccumulation = saturate,
+                                                        .scope = VK_SCOPE_SUBGROUP_KHR};
+      }
    }
 }
 

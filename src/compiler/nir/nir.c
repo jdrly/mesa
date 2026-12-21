@@ -2159,6 +2159,18 @@ nir_block_get_following_loop(nir_block *block)
    return nir_cf_node_as_loop(next_node);
 }
 
+nir_loop *
+nir_find_next_loop(nir_block *block)
+{
+   for (; block; block = nir_block_cf_tree_next(block)) {
+      nir_loop *loop = nir_block_get_following_loop(block);
+      if (loop)
+         return loop;
+   }
+
+   return NULL;
+}
+
 static int
 compare_block_index(const void *p1, const void *p2)
 {
@@ -2250,6 +2262,16 @@ nir_index_instrs(nir_function_impl *impl)
    return index;
 }
 
+nir_loop *
+nir_get_loop_from_first_loop_block(nir_block *block)
+{
+   nir_cf_node *parent = block->cf_node.parent;
+
+   return parent->type == nir_cf_node_loop &&
+          block == nir_loop_first_block(nir_cf_node_as_loop(parent)) ?
+            nir_cf_node_as_loop(parent) : NULL;
+}
+
 void
 nir_shader_clear_pass_flags(nir_shader *shader)
 {
@@ -2258,6 +2280,11 @@ nir_shader_clear_pass_flags(nir_shader *shader)
          nir_foreach_instr(instr, block) {
             instr->pass_flags = 0;
          }
+
+         nir_loop *loop = nir_get_loop_from_first_loop_block(block);
+
+         if (loop)
+            loop->pass_flags = 0;
       }
    }
 }
@@ -3034,6 +3061,33 @@ nir_instr_can_speculate(nir_instr *instr)
    }
 
    return false;
+}
+
+bool
+nir_instr_can_change_active_invocations(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+      /* Disabling invocations is change. */
+      return true;
+   case nir_intrinsic_trace_ray:
+   case nir_intrinsic_execute_callable:
+   case nir_intrinsic_report_ray_intersection:
+      /* These are allowed to completely change the set of active invocations. */
+      return true;
+   default:
+      return false;
+   }
 }
 
 nir_src *
@@ -3918,7 +3972,9 @@ nir_slot_is_sysval_output(gl_varying_slot slot, mesa_shader_stage next_shader)
              slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE ||
              /* NV_mesh_shader_only */
              slot == VARYING_SLOT_PRIMITIVE_COUNT ||
-             slot == VARYING_SLOT_PRIMITIVE_INDICES;
+             slot == VARYING_SLOT_PRIMITIVE_INDICES ||
+             /* EXT_mesh_shader_only */
+             slot == VARYING_SLOT_CULL_PRIMITIVE;
 
    case MESA_SHADER_TESS_EVAL:
       return slot == VARYING_SLOT_TESS_LEVEL_OUTER ||

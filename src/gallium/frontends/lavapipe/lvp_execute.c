@@ -1118,6 +1118,7 @@ static void handle_graphics_pipeline(struct lvp_pipeline *pipeline,
       }
    } else if (ps->rp->color_attachment_count == 0) {
       memset(&state->blend_state, 0, sizeof(state->blend_state));
+      state->blend_state.independent_blend_enable = true;
       state->blend_state.rt[0].colormask = 0xf;
       state->blend_dirty = true;
    }
@@ -2077,8 +2078,10 @@ static void handle_end_rendering(struct vk_cmd_queue_entry *cmd,
       lvp_image_decompress(state, image, level, &box);
    }
 
-   if (!state->poison_mem)
+   if (!state->poison_mem) {
+      state->framebuffer.viewmask = 0;
       return;
+   }
 
    /* ensure that textures are correctly framebuffer-referenced in llvmpipe */
    if (state->fb_remapped) {
@@ -2132,6 +2135,7 @@ static void handle_end_rendering(struct vk_cmd_queue_entry *cmd,
                                           false);
       }
    }
+   state->framebuffer.viewmask = 0;
 }
 
 static void

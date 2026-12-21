@@ -381,6 +381,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_robustness = true,
 #ifdef TU_USE_WSI_PLATFORM
       .EXT_present_timing = has_calibrated_timestamps,
 #endif
@@ -1119,7 +1120,7 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
 {
    p->minSubgroupSize = pdevice->info->threadsize_base;
    p->maxSubgroupSize = tu_subgroup_size(pdevice);
-   p->maxComputeWorkgroupSubgroups = pdevice->info->max_waves;
+   p->maxComputeWorkgroupSubgroups = pdevice->info->max_wg_waves;
    /* Only compute and fragment shaders can run with a doubled wave size, the
     * geometry stages always run at threadsize_base.  So when we expose more
     * than one possible subgroup size we can't honor a required subgroup size
@@ -1265,7 +1266,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
       props->maxComputeWorkGroupCount[1] =
       props->maxComputeWorkGroupCount[2] = 65535;
    props->maxComputeWorkGroupInvocations =
-      tu_subgroup_size(pdevice) * pdevice->info->max_waves;
+      tu_subgroup_size(pdevice) * pdevice->info->max_wg_waves;
    props->maxComputeWorkGroupSize[0] =
       props->maxComputeWorkGroupSize[1] =
       props->maxComputeWorkGroupSize[2] =
@@ -1324,8 +1325,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
       pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
    props->strictLines = !pdevice->info->props.is_a702;
    props->standardSampleLocations = true;
-   props->optimalBufferCopyOffsetAlignment = 128;
-   props->optimalBufferCopyRowPitchAlignment = 128;
+   props->optimalBufferCopyOffsetAlignment = 64;
+   props->optimalBufferCopyRowPitchAlignment = 64;
    props->nonCoherentAtomSize = 64;
 
    props->apiVersion =
@@ -1729,11 +1730,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    const struct fd_dev_info info = fd_dev_info(&device->dev_id);
    assert(info.chip);
 
-   /* Print a suffix if raytracing is disabled by the SW fuse, in an attempt
-    * to avoid confusion when apps don't work.
+   /* Print a suffix for GPUs with ray-intersection support if raytracing is
+    * disabled by the SW fuse, in an attempt to avoid confusion when apps
+    * don't work.
     */
-   bool raytracing_disabled = info.props.has_sw_fuse &&
-      !device->has_raytracing;
+   bool raytracing_disabled = info.props.has_ray_intersection &&
+      info.props.has_sw_fuse && !device->has_raytracing;
    const char *rt_suffix = raytracing_disabled ? " (raytracing disabled)" : "";
 
    if (strncmp(fd_name, "FD", 2) == 0) {
@@ -1758,6 +1760,10 @@ tu_physical_device_init(struct tu_physical_device *device,
    case 8: {
       device->dev_info = info;
       device->info = &device->dev_info;
+
+      /* MSM has PC_CHICKEN_BITS_3 b20 set and firmware with the fix. */
+      if (!is_kgsl(instance))
+         device->dev_info.quirks.QCTDD11454083_indexed_draw_degenerate_prims = false;
 
       device->usable_gmem_size_gmem =
          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
@@ -2859,7 +2865,7 @@ tu_device_destroy_mutexes(struct tu_device *device)
 
    u_rwlock_destroy(&device->dma_bo_lock);
    u_rwlock_destroy(&device->vm_bind_fence_lock);
-   pthread_mutex_destroy(&device->submit_mutex);
+   mtx_destroy(&device->submit_mutex);
 
    if (device->physical_device->has_set_iova) {
       mtx_destroy(&device->vma_mutex);
@@ -2951,6 +2957,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+   device->vm_bind_fence_fd = -1;
 
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
@@ -2983,8 +2990,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    u_rwlock_init(&device->dma_bo_lock);
    u_rwlock_init(&device->vm_bind_fence_lock);
-   pthread_mutex_init(&device->submit_mutex, NULL);
-   device->vm_bind_fence_fd = -1;
+   mtx_init(&device->submit_mutex, mtx_plain);
 
    if (physical_device->has_set_iova) {
       mtx_init(&device->vma_mutex, mtx_plain);
@@ -3121,12 +3127,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    tu_bo_suballocator_init(&device->event_suballoc, device,
-      getpagesize(), TU_BO_ALLOC_INTERNAL_RESOURCE,
+      os_page_size, TU_BO_ALLOC_INTERNAL_RESOURCE,
       "event_suballoc");
 
    tu_bo_suballocator_init(
       &device->vis_stream_suballocator, device,
-      getpagesize(),
+      os_page_size,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                           TU_BO_ALLOC_ALLOW_DUMP |
                                           tu_bo_ib1_flags(device)),
@@ -3252,6 +3258,10 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    if (autotune_disable_preempt_optimize)
       device->autotune->disable_preempt_optimize();
 
+   device->a6xx_use_legacy_indirect_draws = physical_device->info->props.indirect_multi_binning_quirk &&
+                                            !TU_DEBUG(SYSMEM) &&
+                                            (TU_DEBUG(GMEM) || !device->autotune->sysmem_by_default());
+
    result = tu_init_bin_preamble(device);
    if (result != VK_SUCCESS)
       goto fail_bin_preamble;
@@ -3265,28 +3275,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    tu_init_dbg_reg_stomper(device);
 
    /* Initialize a condition variable for timeline semaphore */
-   pthread_condattr_t condattr;
-   if (pthread_condattr_init(&condattr) != 0) {
+   if (u_cnd_monotonic_init(&device->timeline_cond) != thrd_success) {
       result = vk_startup_errorf(physical_device->instance,
                                  VK_ERROR_INITIALIZATION_FAILED,
-                                 "pthread condattr init");
+                                 "u_cnd_monotonic_init failed");
       goto fail_timeline_cond;
    }
-   if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
-      pthread_condattr_destroy(&condattr);
-      result = vk_startup_errorf(physical_device->instance,
-                                 VK_ERROR_INITIALIZATION_FAILED,
-                                 "pthread condattr clock setup");
-      goto fail_timeline_cond;
-   }
-   if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
-      pthread_condattr_destroy(&condattr);
-      result = vk_startup_errorf(physical_device->instance,
-                                 VK_ERROR_INITIALIZATION_FAILED,
-                                 "pthread cond init");
-      goto fail_timeline_cond;
-   }
-   pthread_condattr_destroy(&condattr);
 
    device->use_z24uint_s8uint =
       physical_device->info->props.has_z24uint_s8uint &&
@@ -3333,8 +3327,6 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    device->vk.cmd_dispatch_unaligned = tu_dispatch_unaligned;
-   device->vk.write_buffer_cp = tu_write_buffer_cp;
-   device->vk.flush_buffer_write_cp = tu_flush_buffer_write_cp;
    device->vk.cmd_fill_buffer_addr = tu_cmd_fill_buffer_addr;
 
    device->vis_stream_count = 0;
@@ -3463,9 +3455,6 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    tu_bo_finish(device, device->global_bo);
 
-   if (device->vm_bind_fence_fd != -1)
-      close(device->vm_bind_fence_fd);
-
    if (device->vis_stream_bo)
       tu_bo_finish(device, device->vis_stream_bo);
 
@@ -3505,7 +3494,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    u_vector_finish(&device->zombie_vmas);
 
-   pthread_cond_destroy(&device->timeline_cond);
+   u_cnd_monotonic_destroy(&device->timeline_cond);
    _mesa_hash_table_destroy(device->bo_sizes, NULL);
    vk_free(&device->vk.alloc, device->submit_bo_list);
    util_dynarray_fini(&device->dump_bo_list);
@@ -3799,10 +3788,7 @@ tu_AllocateMemory(VkDevice _device,
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
 
-   const VkBufferDeviceAddressAlignmentAllocateInfoVALVE *align_info =
-      vk_find_struct_const(pAllocateInfo->pNext,
-                           BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
-   uint64_t alignment = align_info ? align_info->alignment : 0;
+   const uint64_t alignment = mem->vk.alignment;
 
    if (fd_info && fd_info->handleType) {
       assert(fd_info->handleType ==
@@ -4339,11 +4325,11 @@ tu_CreateFramebuffer(VkDevice _device,
                    VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT &&
                 image_info->usage &
                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
-               struct fdl_lrz_fdm_extra_size extra_size =
-                  TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
-                     device->physical_device->info, image_info->width,
-                     image_info->height, pass->attachments[0].samples,
-                     image_info->layerCount);
+               const struct tu_render_pass_attachment *att = &pass->attachments[i];
+               struct fdl_lrz_fdm_extra_size extra_size = TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
+                  device->physical_device->info, image_info->width, image_info->height, att->samples,
+                  image_info->layerCount,
+                  tu_fdm_offset_max_tile_size(device->physical_device, att->cpp, image_info->layerCount));
                framebuffer->max_tile_w_constraint = extra_size.extra_width;
                framebuffer->max_tile_h_constraint = extra_size.extra_height;
                break;

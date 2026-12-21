@@ -29,6 +29,7 @@
 #include "dxil_function.h"
 #include "dxil_module.h"
 #include "dxil_nir.h"
+#include "dxil_nir_lower_vulkan_ssbo_var_ptrs.h"
 #include "dxil_signature.h"
 
 #include "nir/nir_builder.h"
@@ -3354,8 +3355,7 @@ get_resource_handle(struct ntd_context *ctx, nir_src *src, enum dxil_resource_cl
    assert(src->ssa->num_components == 1 && src->ssa->bit_size == 32);
    nir_const_value *const_block_index = nir_src_as_const_value(*src);
    const struct dxil_value *handle_entry = NULL;
-   if (const_block_index) {
-      assert(ctx->opts->environment != DXIL_ENVIRONMENT_VULKAN);
+   if (const_block_index && ctx->opts->environment != DXIL_ENVIRONMENT_VULKAN) {
       switch (kind) {
       case DXIL_RESOURCE_KIND_CBUFFER:
          handle_entry = ctx->cbv_handles[const_block_index->u32];
@@ -3381,9 +3381,32 @@ get_resource_handle(struct ntd_context *ctx, nir_src *src, enum dxil_resource_cl
    if (handle_entry)
       return handle_entry;
 
-   if (nir_src_as_deref(*src) ||
-       ctx->opts->environment == DXIL_ENVIRONMENT_VULKAN) {
+   if (nir_src_as_deref(*src))
       return get_src_ssa(ctx, src->ssa, 0);
+
+   if (ctx->opts->environment == DXIL_ENVIRONMENT_VULKAN) {
+      const struct dxil_value *val = get_src_ssa(ctx, src->ssa, 0);
+      if (!val || dxil_value_get_type(val) == dxil_module_get_handle_type(&ctx->mod))
+         return val;
+
+      /* In bindless mode, SSBO/BDA accesses without a load_vulkan_descriptor
+       * carry the raw descriptor heap index (always a UAV descriptor in the
+       * heap) instead of a handle. Bound mode resolves variable pointers back
+       * to load_vulkan_descriptor before emission, so anything else is a bug.
+       */
+      if (!ctx->opts->vulkan_bindless || kind != DXIL_RESOURCE_KIND_RAW_BUFFER) {
+         assert(!"Vulkan resource access without a handle");
+         return NULL;
+      }
+
+      const struct dxil_value *heap_idx = get_src(ctx, src, 0, nir_type_uint32);
+      const struct dxil_value *unannotated_handle =
+         emit_createhandle_heap(ctx, heap_idx, false, true);
+      const struct dxil_value *res_props =
+         dxil_module_get_buffer_res_props_const(&ctx->mod, DXIL_RESOURCE_CLASS_UAV, kind);
+      if (!unannotated_handle || !res_props)
+         return NULL;
+      return emit_annotate_handle(ctx, unannotated_handle, res_props);
    }
 
    unsigned space = 0;
@@ -3694,21 +3717,28 @@ emit_store_output_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *in
 static bool
 emit_load_input_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *intr)
 {
-   bool attr_at_vertex = false;
-   if (ctx->mod.shader_kind == DXIL_PIXEL_SHADER &&
-      ctx->opts->interpolate_at_vertex &&
-      ctx->opts->provoking_vertex != 0 &&
-      (nir_intrinsic_dest_type(intr) & nir_type_float)) {
-      nir_variable *var = nir_find_variable_with_driver_location(ctx->shader, nir_var_shader_in, nir_intrinsic_base(intr));
-
-      attr_at_vertex = var && var->data.interpolation == INTERP_MODE_FLAT;
-   }
-
    bool is_patch_constant = (ctx->mod.shader_kind == DXIL_DOMAIN_SHADER &&
                              intr->intrinsic == nir_intrinsic_load_input) ||
                             (ctx->mod.shader_kind == DXIL_HULL_SHADER &&
                              intr->intrinsic == nir_intrinsic_load_output);
    bool is_output_control_point = intr->intrinsic == nir_intrinsic_load_per_vertex_output;
+
+   uint8_t *io_mappings =
+      is_patch_constant ? ctx->mod.patch_mappings :
+      is_output_control_point ? ctx->mod.output_mappings :
+      ctx->mod.input_mappings;
+   uint8_t io_index = io_mappings[nir_intrinsic_base(intr)];
+
+   bool attr_at_vertex = false;
+   if (ctx->mod.shader_kind == DXIL_PIXEL_SHADER &&
+       ctx->opts->interpolate_at_vertex &&
+       ctx->opts->provoking_vertex != 0 &&
+       intr->intrinsic == nir_intrinsic_load_input &&
+       (intr->def.bit_size == 16 || intr->def.bit_size == 32)) {
+      const struct dxil_psv_signature_element *psv_in = &ctx->mod.psv_inputs[io_index];
+      attr_at_vertex = psv_in->semantic_kind == DXIL_SEM_ARBITRARY &&
+                       psv_in->interpolation_mode == DXIL_INTERP_CONSTANT;
+   }
 
    unsigned opcode_val;
    const char *func_name;
@@ -3732,11 +3762,6 @@ emit_load_input_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *intr
    if (!opcode)
       return false;
 
-   uint8_t *io_mappings =
-      is_patch_constant ? ctx->mod.patch_mappings :
-      is_output_control_point ? ctx->mod.output_mappings :
-      ctx->mod.input_mappings;
-   uint8_t io_index = io_mappings[nir_intrinsic_base(intr)];
    const struct dxil_value *input_id = dxil_module_get_int32_const(&ctx->mod, io_index);
    if (!input_id)
       return false;
@@ -6706,9 +6731,37 @@ nir_to_dxil_impl(struct ntd_context *ctx, struct blob *blob)
    NIR_PASS(_, s, dxil_nir_lower_system_values);
    NIR_PASS(_, s, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_system_value | nir_var_shader_out, NULL, NULL);
 
+   /* Bound-mode SSBO variable pointer lowering must run inside nir_to_dxil_impl()
+    * around optimize_nir(), nir_opt_load_store_vectorize, and
+    * nir_lower_mem_access_bit_sizes so ids fold before resolving to handles.
+    */
+   struct dxil_nir_vulkan_ssbo_var_ptr_state ssbo_var_ptrs = { 0 };
+   bool lowered_bound_ssbo_var_ptrs = false;
+   if (opts->environment == DXIL_ENVIRONMENT_VULKAN && !opts->vulkan_bindless) {
+      if (!dxil_nir_lower_vulkan_ssbo_var_ptrs_prepare(s, ctx->ralloc_ctx,
+                                                       &ssbo_var_ptrs,
+                                                       &lowered_bound_ssbo_var_ptrs))
+         return false;
+      if (lowered_bound_ssbo_var_ptrs)
+         NIR_PASS(_, s, dxil_nir_lower_vulkan_ssbo_var_ptrs, &ssbo_var_ptrs);
+   }
+
    /* Do a round of optimization to try to vectorize loads/stores. Otherwise the addresses used for loads
     * might be too opaque for the pass to see that they're next to each other. */
    optimize_nir(s, opts);
+
+   /* Resolve constant bound-mode SSBO ids back to real descriptors before
+    * nir_opt_load_store_vectorize, whose nir_chase_binding() treats raw
+    * constant resource indices as GL bindings and could misattribute
+    * ACCESS_RESTRICT from an unrelated binding.
+    */
+   if (lowered_bound_ssbo_var_ptrs) {
+      bool resolved_const = false;
+      NIR_PASS(resolved_const, s, dxil_nir_resolve_vulkan_ssbo_var_ptrs_const,
+               &ssbo_var_ptrs);
+      if (resolved_const)
+         NIR_PASS(_, s, nir_opt_cse);
+   }
 
 /* Vectorize UBO/SSBO accesses aggressively. This can help increase alignment to enable us to do better
     * chunking of loads and stores after lowering bit sizes. Ignore load/store size limitations here, we'll
@@ -6730,6 +6783,11 @@ nir_to_dxil_impl(struct ntd_context *ctx, struct blob *blob)
    };
    NIR_PASS(_, s, nir_lower_mem_access_bit_sizes, &mem_size_options);
 
+   if (opts->environment == DXIL_ENVIRONMENT_VULKAN) {
+      NIR_PASS(_, s, dxil_nir_resolve_vulkan_ssbo_var_ptrs,
+               lowered_bound_ssbo_var_ptrs ? &ssbo_var_ptrs : NULL);
+   }
+
    /* Lastly, conver byte-address UBO loads to vec-addressed. This pass can also deal with selecting sub-
     * components from the load and dealing with vec-straddling loads. */
    NIR_PASS(_, s, nir_lower_ubo_vec4);
@@ -6750,6 +6808,8 @@ nir_to_dxil_impl(struct ntd_context *ctx, struct blob *blob)
       NIR_PASS(_, s, nir_opt_dce);
       NIR_PASS(_, s, dxil_nir_fixup_tess_level_for_domain);
    }
+
+   NIR_PASS(_, s, dxil_nir_clamp_var_array_indices, nir_var_function_temp);
 
    optimize_nir(s, opts);
 

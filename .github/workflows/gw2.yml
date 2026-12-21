@@ -60,16 +60,16 @@ env:
   # always agree. The source under test stays $COMMIT.
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
   TESTS: ${{ github.workspace }}/gw2-ci/tests/gw2
-  # I use the Mesa commit from Mach9 v0.7.0's release build (athei/mach9 run 47876076680).
-  BASE_COMMIT: 9931d345cf3f3cd0e9f0ff887026526ac9eaebf3
+  # I use the Mesa commit from Mach9 v0.8.1's release build (athei/mach9 run 49889494065).
+  BASE_COMMIT: ec4684d47860553b33891d8fe37675d36ad808d1
   RUNNER: &runner xcode-27
   XCODE_VERSION: "27.2"
   # Mach9 used xcode-27-arm64 20261123.0387.2, SDK 27.2 (26B118) and clang-2100.4.1.1.
   ENGINE_RUNNER: xcode-27
   ENGINE_XCODE_VERSION: "27.2"
   MESA_PYTHON_REQUIREMENTS: mako==1.4.3 markupsafe==3.0.4 meson==1.12.1 packaging==26.4 pyyaml==6.0.4
-  MACH9_VERSION: v0.7.0
-  MACH9_SHA256: b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9
+  MACH9_VERSION: v0.8.1
+  MACH9_SHA256: 8919bf14223fe977c82be975122d651f3c5d4e9508d28d2f9ad1a7598b933a25
 
 defaults:
   run:
@@ -199,8 +199,9 @@ jobs:
         run: |
           echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
           mkdir -p "$ENGINE"
-          tar -xf toolchains/mach9.tar.xz -C "$ENGINE" --strip-components 1 \
-            wine/lib/external/libvulkan_kosmickrisp.dylib wine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+          tar -xf toolchains/mach9.tar.xz -C "$ENGINE" --strip-components 5 \
+            wine/wine.app/Contents/SharedSupport/wine/lib/external/libvulkan_kosmickrisp.dylib \
+            wine/wine.app/Contents/SharedSupport/wine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
           find "$ENGINE" -type f -exec shasum -a 256 {} +
 
       # Mach9's pins/brew-formulae, as far as build-mesa.sh uses them (MESA_FORMULAE, bison), and ninja
@@ -338,8 +339,9 @@ jobs:
             "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
           echo "$MACH9_SHA256  $RUNNER_TEMP/mach9.tar.xz" | sha256sum -c
           mkdir "$RUNNER_TEMP/engine"
-          tar -xf "$RUNNER_TEMP/mach9.tar.xz" -C "$RUNNER_TEMP/engine" --strip-components 1 \
-            wine/lib/external/libvulkan_kosmickrisp.dylib wine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+          tar -xf "$RUNNER_TEMP/mach9.tar.xz" -C "$RUNNER_TEMP/engine" --strip-components 5 \
+            wine/wine.app/Contents/SharedSupport/wine/lib/external/libvulkan_kosmickrisp.dylib \
+            wine/wine.app/Contents/SharedSupport/wine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
           python3 -I .github/gw2/compare.py selftest "$RUNNER_TEMP/engine/lib/external/libvulkan_kosmickrisp.dylib" \
             "$RUNNER_TEMP/engine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
 

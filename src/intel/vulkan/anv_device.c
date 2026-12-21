@@ -84,6 +84,7 @@ anv_device_init_trivial_batch(struct anv_device *device)
       return result;
 
    struct anv_batch batch = {
+      .devinfo = device->info,
       .start = device->trivial_batch_bo->map,
       .next = device->trivial_batch_bo->map,
       .end = device->trivial_batch_bo->map + 4096,
@@ -101,7 +102,8 @@ get_bo_from_pool(struct intel_batch_decode_bo *ret,
                  uint64_t address)
 {
    anv_block_pool_foreach_bo(bo, pool) {
-      uint64_t bo_address = intel_48b_address(bo->offset);
+      uint64_t bo_address = intel_uncanonical_address(pool->device->info,
+                                                      bo->offset);
       if (address >= bo_address && address < (bo_address + bo->size)) {
          *ret = (struct intel_batch_decode_bo) {
             .addr = bo_address,
@@ -124,8 +126,8 @@ get_bo_from_shader_heap(struct intel_batch_decode_bo *ret,
    BITSET_FOREACH_SET(i, device->shader_heap.allocated_bos, ANV_SHADER_HEAP_MAX_BOS) {
       struct anv_bo *bo = device->shader_heap.bos[i].bo;
 
-      /* Match the 48b-addressing convention used elsewhere */
-      uint64_t base = intel_48b_address(bo->offset);
+      /* Match the uncanonical-address convention used elsewhere */
+      uint64_t base = intel_uncanonical_address(device->info, bo->offset);
       uint64_t size = bo->size;
 
       if (address >= base && address < base + size) {
@@ -1267,8 +1269,8 @@ VkResult anv_CreateDevice(
       device->vk.enabled_features.robustBufferAccess ||
       device->vk.enabled_features.nullDescriptor;
 
-   device->breakpoint = anv_state_pool_alloc(anv_device_get_dynamic_state_pool(device), 4,
-                                             4);
+   device->breakpoint = anv_state_pool_alloc(anv_device_get_dynamic_state_pool(device), 8,
+                                             8);
    p_atomic_set(&device->draw_call_count, 0);
    p_atomic_set(&device->dispatch_call_count, 0);
 
@@ -1735,8 +1737,8 @@ done:
                 "anv_enable_alloc_oversubscription=false");
    }
 
-   assert(addr == intel_48b_address(addr));
-   return intel_canonical_address(addr);
+   assert(addr == intel_uncanonical_address(device->info, addr));
+   return intel_canonical_address(device->info, addr);
 }
 
 void
@@ -1751,11 +1753,12 @@ anv_vma_free(struct anv_device *device,
           vma_heap == &device->vma_trtt ||
           vma_heap == &device->vma_null_initialized);
 
-   const uint64_t addr_48b = intel_48b_address(address);
+   const uint64_t uncanonical_address =
+      intel_uncanonical_address(device->info, address);
 
    simple_mtx_lock(&device->vma_mutex);
 
-   util_vma_heap_free(vma_heap, addr_48b, size);
+   util_vma_heap_free(vma_heap, uncanonical_address, size);
 
    simple_mtx_unlock(&device->vma_mutex);
 }

@@ -93,7 +93,7 @@ if with_tests
         '@OUTPUT@',
       ],
       output : 'split_torx_@0@.stamp'.format(model),
-      build_by_default : true,
+      build_by_default : false,
       depend_files : [files('tests/split_torx_tests.py', 'tests/extract_subgraph.py'),
                       torx_model_pt2[model]],
     )}
@@ -113,10 +113,10 @@ if with_tests
           '@OUTPUT@',
         ],
         output : 'compile_@0@_@1@.stamp'.format(device, model),
-        build_by_default : true,
+        build_by_default : false,
         depends : [libtorx, torx_abi_check, torx_split_targets[model]],
         depend_files : [torx_py_sources, files('tests/compile_torx_common.py', 'tests/compile_torx_tests.py',
-                                               'tests/extract_subgraph.py')],
+                                               'tests/extract_subgraph.py', 'tests/torx_sources_hash.py')],
         env : {
           'LD_LIBRARY_PATH' : meson.current_build_dir(),
           'MESA_ML_DEVICE' : device,
@@ -149,10 +149,10 @@ if with_tests
           '@OUTPUT@',
         ],
         output : 'compile_model_@0@_@1@.stamp'.format(device, model),
-        build_by_default : true,
+        build_by_default : false,
         depends : [libtorx, torx_abi_check, torx_split_targets[model]],
         depend_files : [torx_py_sources, files('tests/compile_torx_common.py', 'tests/compile_torx_tests.py',
-                                               'tests/extract_subgraph.py')],
+                                               'tests/extract_subgraph.py', 'tests/torx_sources_hash.py')],
         env : {
           'LD_LIBRARY_PATH' : meson.current_build_dir(),
           'MESA_ML_DEVICE' : device,
@@ -162,8 +162,22 @@ if with_tests
   endforeach
 
   if torx_available_models.length() > 0
+    alias_target('torx-test-data', compile_torx_tests_targets)
+
+    torx_sources_hash_h = custom_target(
+      'torx_sources_hash.h',
+      input : [torx_py_sources,
+               files('tests/compile_torx_common.py',
+                     'tests/compile_torx_tests.py',
+                     'tests/extract_subgraph.py')],
+      output : 'torx_sources_hash.h',
+      command : [prog_python, files('tests/torx_sources_hash.py'), '@OUTPUT@',
+                 '@INPUT@'],
+      depend_files : files('tests/torx_sources_hash.py'),
+    )
+
     executable('test_torx',
-      files('tests/test_torx.cpp', 'tests/test_torx_helpers.cpp'),
+      [files('tests/test_torx.cpp', 'tests/test_torx_helpers.cpp'), torx_sources_hash_h],
       include_directories : [ inc_src, inc_include, inc_gallium, inc_gallium_aux,
                               include_directories('tests'), include_directories('../../frontends/torx') ],
       link_with : libtorx,

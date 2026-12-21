@@ -136,6 +136,9 @@ def declare_options(android_version):
         B("anv_enable_push_pointer_promotion", False,
           "Promote 64bit pointers in push constants to pushed buffers (3DSTATE_CONSTANT*)",
           c_name="enable_push_pointer_promotion"),
+        B("anv_scale_uncompressed_to_bc_copy_offset", False,
+          "Enable scaling of uncompressed to BC copy offset",
+          c_name="scale_uncompressed_to_bc_copy_offset"),
 
         # Workaround command emission
         B("anv_barrier_post_untyped_clear_shader", False,
@@ -308,6 +311,9 @@ def declare_options(android_version):
         B("fake_sparse", False,
           "Advertise support for sparse binding of textures regardless of real support",
           c_name="fake_sparse"),
+        B("anv_force_sparse_residency_non_resident_strict", False,
+          "Force enable sparseResidencyNonResidentStrict on devices without LSC",
+          c_name="force_non_resident_strict"),
         B("anv_enable_scratch_page", True,
           "Disables surface padding and suppresses all page faults, drops writes and returns zeros on reads.",
           c_name="scratch_page"),

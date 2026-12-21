@@ -93,6 +93,8 @@ pre_args = [
   '-D__STDC_FORMAT_MACROS',
   '-D__STDC_LIMIT_MACROS',
   '-DPACKAGE_VERSION="@0@"'.format(project_version),
+  # Just the numeric major.minor.patch, without suffixes like -devel or -rc1.
+  '-DPACKAGE_VERSION_NUMERIC="@0@"'.format(meson.project_version().split('-')[0]),
 ]
 # Arguments for c or cpp compiler, can be compiler options
 c_cpp_args = []
@@ -658,10 +660,25 @@ if not have_mtls_dialect
     # The way to specify the TLSDESC dialect is architecture-specific.
     # We probe both because there is not a fallback guaranteed to work for all
     # future architectures.
+    #
+    # The TLS access has to live in a shared library: in an executable the
+    # linker relaxes it, even with -fpic, so the test would pass without libc
+    # support (e.g. glibc on RISC-V, which rejects R_RISCV_TLSDESC).
+    conftest_tlsdesc = files('build-support/conftest-tlsdesc.c')
+    conftest_tlsdesc_dir = join_paths(meson.project_build_root(), 'meson-private')
+    conftest_tlsdesc_lib = join_paths(conftest_tlsdesc_dir, 'libconftest-tlsdesc.so')
     foreach tlsdesc_arg : ['-mtls-dialect=gnu2', '-mtls-dialect=desc']
-      # -fpic to force dynamic tls, otherwise TLS relaxation defeats check
-      tlsdesc_test = cc.run('int __thread x; int main() { return x; }',
-                            args: [tlsdesc_arg, '-fpic'],
+      tlsdesc_lib = run_command(cc.cmd_array(), get_option('c_args'),
+                                get_option('c_link_args'), tlsdesc_arg,
+                                '-fpic', '-shared', '-DCONFTEST_TLSDESC_LIB',
+                                '-o', conftest_tlsdesc_lib, conftest_tlsdesc,
+                                check : false)
+      if tlsdesc_lib.returncode() != 0
+        continue
+      endif
+      tlsdesc_test = cc.run(conftest_tlsdesc,
+                            args: [conftest_tlsdesc_lib,
+                                   '-Wl,-rpath,' + conftest_tlsdesc_dir],
                             name: tlsdesc_arg)
       if tlsdesc_test.returncode() == 0 and (
             # check for lld 13 bug: https://gitlab.freedesktop.org/mesa/mesa/-/issues/5665
@@ -715,7 +732,7 @@ if with_gallium_d3d12 or with_microsoft_clc or with_microsoft_vk or (with_any_vk
   dep_dxheaders = dependency('directx-headers', required : false)
   if not dep_dxheaders.found()
     dep_dxheaders = dependency('DirectX-Headers',
-      version : '>= 1.619.1',
+      version : '>= 1.620.2',
       fallback : ['DirectX-Headers', 'dep_dxheaders'],
       required : with_gallium_d3d12 or with_microsoft_vk
     )
@@ -1393,7 +1410,7 @@ cpp_msvc_compat_args = []
 soong_compat_c_args = []
 soong_compat_cpp_args = []
 ld_args_gc_sections = []
-if cc.get_argument_syntax() == 'msvc'
+if cc.get_argument_syntax() == 'msvc' and cc.get_id() != 'clang-cl'
   _trial = [
     '/wd4018',  # signed/unsigned mismatch
     '/wd4056',  # overflow in floating-point constant arithmetic
@@ -1482,8 +1499,9 @@ else
   # own sections and GC the sections after linking.  This lets drivers
   # drop shared code unused by that specific driver (particularly
   # relevant for Vulkan drivers).
-  if cc.links('static char unused() { return 5; } int main() { return 0; }',
-              args : '-Wl,--gc-sections', name : 'gc-sections')
+  if (cc.get_argument_syntax() != 'msvc' and
+      cc.links('static char unused() { return 5; } int main() { return 0; }',
+               args : '-Wl,--gc-sections', name : 'gc-sections'))
     ld_args_gc_sections += '-Wl,--gc-sections'
     _trial_c += ['-ffunction-sections', '-fdata-sections']
     _trial_cpp += ['-ffunction-sections', '-fdata-sections']
@@ -1843,7 +1861,8 @@ endif
 
 # Check for some linker flags
 ld_args_bsymbolic = []
-if cc.links('int main() { return 0; }', args : '-Wl,-Bsymbolic', name : 'Bsymbolic')
+if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
+                                                   args : '-Wl,-Bsymbolic', name : 'Bsymbolic')
   ld_args_bsymbolic += '-Wl,-Bsymbolic'
 endif
 ld_args_nodelete = []
@@ -1858,7 +1877,7 @@ if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
   with_ld_version_script = true
 endif
 with_ld_dynamic_list = false
-if cc.links('int main() { return 0; }',
+if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
             args : '-Wl,--dynamic-list=@0@'.format(
               join_paths(meson.current_source_dir(), 'build-support/conftest.dyn')),
             name : 'dynamic-list')
@@ -2031,9 +2050,9 @@ else
   llvm_modules += ['mcjit']
 endif
 
-if (with_amd_vk or with_gallium_radeonsi) and amd_with_llvm
+if ((with_amd_vk or with_gallium_radeonsi) and amd_with_llvm) or llvm_with_orcjit
   _llvm_version = '>= 18.0.0'
-elif with_clc or llvm_with_orcjit
+elif with_clc
   _llvm_version = '>= 15.0.0'
 else
   _llvm_version = '>= 8.0.0'

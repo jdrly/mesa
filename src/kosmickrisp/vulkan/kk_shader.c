@@ -1824,7 +1824,12 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       }
    }
 
-   data->code = nir_to_msl(nir, &translate_options);
+   /* nir_to_msl returns its string buffer at the capacity it doubled to, up to
+    * twice the text. The text lives as long as the pipeline, so keep a copy at
+    * its length: a realloc to the smaller size need not give memory back. */
+   char *msl = nir_to_msl(nir, &translate_options);
+   data->code = ralloc_strdup(NULL, msl);
+   ralloc_free(msl);
    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
 
    /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
@@ -2266,14 +2271,17 @@ kk_compile_depth_stencil_state(struct kk_device *device,
    return kk_compile_ds_state(device, &info);
 }
 
+/* Only the vertex shader of a pipeline compiles its stages again, for the
+ * statistics pipeline and when it is deserialized, so the text moves there and
+ * the other stage keeps none. */
 static void
-kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+kk_msl_move(struct msl_compile_data *dst, struct msl_compile_data *src)
 {
-   dst->code = ralloc_strdup(NULL, src->code);
-   dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
+   *dst = *src;
+   memset(src, 0, sizeof(*src));
 }
 
-/* Copies all msl shader data to the vertex and gathers information for pipeline
+/* Moves all msl shader data to the vertex and gathers information for pipeline
  * compilation. */
 static void
 gather_graphics_pipeline_create_info(
@@ -2331,16 +2339,16 @@ gather_graphics_pipeline_create_info(
    info->vs.alpha_to_one =
       info->vs.alpha_to_coverage && state->ms->alpha_to_one_enable;
 
-   /* We need to store all other stage sources in the vertex too otherwise we
-    * won't be able to create the whole pipeline correctly. */
+   /* The vertex shader creates the whole pipeline, so it takes the other
+    * stages' sources. */
    struct kk_shader *gs = NULL;
    for (uint32_t i = 1; i < shader_count; ++i) {
       struct kk_shader *s = shaders[i];
       mesa_shader_stage stage = s->info.stage;
-      kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
+      kk_msl_move(&vs->msl_data[stage], &s->msl_data[stage]);
 
       if (s->info.has_fs_stats) {
-         kk_msl_copy(&vs->fs_stats, &s->fs_stats);
+         kk_msl_move(&vs->fs_stats, &s->fs_stats);
          info->has_fs_stats = true;
       }
 
@@ -2350,11 +2358,11 @@ gather_graphics_pipeline_create_info(
          info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
 
       if (s->info.stage == MESA_SHADER_GEOMETRY) {
-         kk_msl_copy(&vs->gs_main, &s->gs_main);
+         kk_msl_move(&vs->gs_main, &s->gs_main);
          if (s->info.gs.count_words && !s->info.gs.materialize)
-            kk_msl_copy(&vs->gs_count, &s->gs_count);
+            kk_msl_move(&vs->gs_count, &s->gs_count);
          if (s->info.gs.xfb)
-            kk_msl_copy(&vs->gs_pre, &s->gs_pre);
+            kk_msl_move(&vs->gs_pre, &s->gs_pre);
          info->vs.gs = s->info.gs;
          gs = s;
       }
@@ -3267,15 +3275,20 @@ kk_has_gs_main(const struct kk_shader_info *info)
             BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
 }
 
+/* A stage whose text moved into its vertex shader writes an empty one, which
+ * nothing reads: deserializing compiles only vertex and compute shaders. */
 static void
 kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
 {
-   uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
-   uint32_t code_length = strlen(data->code) + 1;
+   const char *entrypoint_name =
+      data->entrypoint_name ? data->entrypoint_name : "";
+   const char *code = data->code ? data->code : "";
+   uint32_t entrypoint_length = strlen(entrypoint_name) + 1;
+   uint32_t code_length = strlen(code) + 1;
    blob_write_uint32(blob, entrypoint_length);
    blob_write_uint32(blob, code_length);
-   blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
-   blob_write_bytes(blob, data->code, code_length);
+   blob_write_bytes(blob, entrypoint_name, entrypoint_length);
+   blob_write_bytes(blob, code, code_length);
 }
 
 static bool

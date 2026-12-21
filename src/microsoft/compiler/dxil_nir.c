@@ -518,6 +518,64 @@ dxil_nir_remove_oob_array_accesses(nir_shader *shader)
                                      NULL);
 }
 
+static bool
+clamp_var_array_index(nir_builder *b, nir_instr *instr, void *data)
+{
+   nir_variable_mode modes = *(const nir_variable_mode *)data;
+
+   if (instr->type != nir_instr_type_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_instr_as_deref(instr);
+   if (deref->deref_type != nir_deref_type_array ||
+       deref->arr.in_bounds ||
+       nir_src_is_const(deref->arr.index) ||
+       !nir_deref_mode_is_in_set(deref, modes) ||
+       !nir_deref_instr_get_variable(deref))
+      return false;
+
+   unsigned len = glsl_get_length(nir_deref_instr_parent(deref)->type);
+   if (!len)
+      return false;
+
+   nir_def *idx = deref->arr.index.ssa;
+   b->cursor = nir_before_instr(&deref->instr);
+   nir_def *clamped = nir_umin(b, idx, nir_imm_intN_t(b, len - 1, idx->bit_size));
+   nir_src_rewrite(&deref->arr.index, clamped);
+   deref->arr.in_bounds = true;
+   return true;
+}
+
+/* Clamp dynamic array deref indices to [0, len - 1] so DXIL getelementptr
+ * inbounds on allocas cannot invoke out-of-bounds UB.
+ */
+bool
+dxil_nir_clamp_var_array_indices(nir_shader *shader, nir_variable_mode modes)
+{
+   bool has_vars = false;
+   if (modes & ~nir_var_function_temp) {
+      nir_foreach_variable_with_modes(var, shader, modes & ~nir_var_function_temp) {
+         has_vars = true;
+         break;
+      }
+   }
+   if (!has_vars && (modes & nir_var_function_temp)) {
+      nir_foreach_function_impl(impl, shader) {
+         if (!exec_list_is_empty(&impl->locals)) {
+            has_vars = true;
+            break;
+         }
+      }
+   }
+   if (!has_vars) {
+      nir_shader_preserve_all_metadata(shader);
+      return false;
+   }
+
+   return nir_shader_instructions_pass(shader, clamp_var_array_index,
+                                       nir_metadata_control_flow, &modes);
+}
+
 /*
  * This pass operates only on 32-bit scalars, so this callback instructs
  * nir_lower_mem_access_bit_sizes_options to turn all shared access into
@@ -592,14 +650,49 @@ lower_shared_to_var(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static bool
-dxil_nir_lower_shared_to_var(nir_shader *nir)
+strip_invalid_shared_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   unsigned words = DIV_ROUND_UP(nir->info.shared_size, 4);
-
-   /* Early exit in the common case that scratch is not used. */
-   if (words == 0) {
+   unsigned shared_size = *(const unsigned *)data;
+   unsigned off_src = 0;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+      off_src = 1;
+      break;
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      off_src = 0;
+      break;
+   default:
       return false;
    }
+
+   if (shared_size > 0 &&
+       (!nir_src_is_const(intr->src[off_src]) ||
+        nir_src_as_uint(intr->src[off_src]) + nir_intrinsic_base(intr) < shared_size))
+      return false;
+
+   if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_rewrite_uses(&intr->def,
+                           nir_undef(b, intr->def.num_components, intr->def.bit_size));
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+dxil_nir_lower_shared_to_var(nir_shader *nir)
+{
+   unsigned shared_size = nir->info.shared_size;
+   unsigned words = DIV_ROUND_UP(shared_size, 4);
+   bool progress = nir_shader_intrinsics_pass(nir, strip_invalid_shared_access,
+                                              nir_metadata_control_flow,
+                                              &shared_size);
+
+   /* Early exit in the common case that shared memory is not used. */
+   if (words == 0)
+      return progress;
 
    /* First, lower bit sizes and vectors as required by lower_shared_to_var */
    nir_lower_mem_access_bit_sizes_options lower_mem_access_options = {
@@ -622,7 +715,6 @@ dxil_nir_lower_shared_to_var(nir_shader *nir)
    nir->info.shared_size = 0;
 
    /* Now clean up the mess we made */
-   bool progress;
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -859,9 +951,9 @@ dxil_nir_split_clip_cull_distance_instr(nir_builder *b,
    /* The deref chain to the clip/cull variables should be simple, just the
     * var and an array with a constant index, otherwise more lowering/optimization
     * might be needed before this pass, e.g. copy prop, lower_io_to_temporaries,
-    * split_var_copies, and/or lower_var_copies. In the case of arrayed I/O like
-    * inputs to the tessellation or geometry stages, there might be a second level
-    * of array index.
+    * and/or lower_var_copies. In the case of arrayed I/O like inputs to the
+    * tessellation or geometry stages, there might be a second level of array
+    * index.
     */
    assert(deref->deref_type == nir_deref_type_var ||
           deref->deref_type == nir_deref_type_array);
@@ -2003,8 +2095,12 @@ is_unaligned_load_store(const nir_instr *instr, const void *state)
    if (!nir_deref_mode_may_be(deref, modes))
       return false;
 
+   unsigned scalar_byte_size = glsl_type_is_boolean(deref->type) ? 4 : glsl_get_bit_size(deref->type) / 8;
    unsigned align_mul = 0, align_offset = 0;
-   nir_get_explicit_deref_align(deref, true, &align_mul, &align_offset);
+   if (!nir_get_explicit_deref_align(deref, true, &align_mul, &align_offset)) {
+      align_mul = scalar_byte_size;
+      align_offset = 0;
+   }
 
    unsigned alignment = align_offset ? 1 << (ffs(align_offset) - 1) : align_mul;
 
@@ -2022,7 +2118,6 @@ is_unaligned_load_store(const nir_instr *instr, const void *state)
       val = intrin->src[1].ssa;
    }
 
-   unsigned scalar_byte_size = glsl_type_is_boolean(deref->type) ? 4 : glsl_get_bit_size(deref->type) / 8;
    unsigned num_components =
       /* If the vector stride is larger than the scalar size, lower_explicit_io will
          * turn this into multiple scalar loads anyway, so we don't have to split it here. */
@@ -2039,7 +2134,10 @@ lower_unaligned_load_store(nir_builder *b, nir_instr *instr, void *state)
    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
    nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
    unsigned align_mul = 0, align_offset = 0;
-   nir_get_explicit_deref_align(deref, true, &align_mul, &align_offset);
+   if (!nir_get_explicit_deref_align(deref, true, &align_mul, &align_offset)) {
+      align_mul = glsl_type_is_boolean(deref->type) ? 4 : glsl_get_bit_size(deref->type) / 8;
+      align_offset = 0;
+   }
    unsigned alignment = align_offset ? 1 << (ffs(align_offset) - 1) : align_mul;
 
    if (intrin->intrinsic == nir_intrinsic_load_deref)
@@ -2606,12 +2704,19 @@ set_deref_variables_coherent(nir_shader *s, nir_deref_instr *deref)
       return;
    }
 
-   /* For derefs with casts, we only support pre-lowered Vulkan accesses */
    assert(deref->deref_type == nir_deref_type_cast);
-   nir_intrinsic_instr *cast_src = nir_def_as_intrinsic(deref->parent.ssa);
-   assert(cast_src->intrinsic == nir_intrinsic_load_vulkan_descriptor);
-   nir_binding binding = nir_chase_binding(cast_src->src[0]);
-   set_binding_variables_coherent(s, binding, nir_var_mem_ssbo);
+   if (!nir_deref_mode_may_be(deref, nir_var_mem_ssbo))
+      return;
+
+   nir_binding binding = nir_chase_binding(nir_src_for_ssa(&deref->def));
+   if (binding.success) {
+      set_binding_variables_coherent(s, binding, nir_var_mem_ssbo);
+   } else {
+      nir_foreach_variable_with_modes(var, s, nir_var_mem_ssbo) {
+         if (!(var->data.access & ACCESS_NON_WRITEABLE))
+            var->data.access |= ACCESS_COHERENT;
+      }
+   }
 }
 
 static nir_def *
@@ -3216,4 +3321,157 @@ dxil_nir_lower_fp32_compare_select(nir_shader *s)
 {
    return nir_shader_alu_pass(s, lower_fp32_compare_select,
                              nir_metadata_control_flow, NULL);
+}
+
+bool
+dxil_nir_is_ssbo_resource_intrinsic(const nir_intrinsic_instr *intr,
+                                    unsigned *buf_src_idx)
+{
+   unsigned idx;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+      idx = 0;
+      break;
+   case nir_intrinsic_store_ssbo:
+      idx = 1;
+      break;
+   default:
+      return false;
+   }
+
+   if (buf_src_idx)
+      *buf_src_idx = idx;
+   return true;
+}
+
+static bool
+is_ssbo_resource_buf_use(const nir_src *use_src)
+{
+   if (nir_src_is_if(use_src) ||
+       nir_src_use_instr(use_src)->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr =
+      nir_instr_as_intrinsic(nir_src_use_instr(use_src));
+   unsigned buf_src_idx = 0;
+   return dxil_nir_is_ssbo_resource_intrinsic(intr, &buf_src_idx) &&
+          use_src == &intr->src[buf_src_idx];
+}
+
+static unsigned
+alu_src_index(const nir_alu_instr *alu, const nir_src *use_src)
+{
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      if (&alu->src[i].src == use_src)
+         return i;
+   }
+   UNREACHABLE("nir_src does not belong to nir_alu_instr");
+}
+
+/* A load_vulkan_descriptor result is (handle, offset). Uses that only read the
+ * offset channel (e.g. the iadd emitted by nir_lower_explicit_io) are fine, and
+ * so is a scalar mov of the handle channel that only feeds the buffer source of
+ * SSBO accesses. Anything else means the handle would end up in a phi, select,
+ * comparison, etc.
+ */
+bool
+dxil_nir_is_direct_ssbo_desc_use(const nir_src *use_src)
+{
+   if (nir_src_is_if(use_src) ||
+       nir_src_use_instr(use_src)->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use_src));
+   if (!(nir_alu_instr_src_read_mask(alu, alu_src_index(alu, use_src)) & 0x1))
+      return true;
+
+   if (alu->op != nir_op_mov || alu->def.num_components != 1 ||
+       alu->src[0].swizzle[0] != 0)
+      return false;
+
+   nir_foreach_use_including_if(mov_use, &alu->def) {
+      if (!is_ssbo_resource_buf_use(mov_use))
+         return false;
+   }
+   return true;
+}
+
+/* Rewrite every non-direct use of a (handle, offset) SSBO descriptor to repl
+ * while leaving direct SSBO memory accesses on desc. Mixed scalar movs of the
+ * handle channel are split so direct accesses keep the descriptor handle while
+ * non-direct uses get channel 0 of repl. If no direct handle uses remain,
+ * remaining offset-only uses are also rewritten so the descriptor load becomes
+ * dead.
+ */
+bool
+dxil_nir_replace_non_direct_ssbo_desc_uses(nir_builder *b,
+                                           nir_def *desc,
+                                           nir_def *repl)
+{
+   assert(desc != repl);
+   assert(desc->num_components == repl->num_components &&
+          desc->bit_size == repl->bit_size);
+
+   bool progress = false;
+   bool has_direct_handle_use = false;
+
+   nir_foreach_use_including_if_safe(use_src, desc) {
+      if (nir_src_is_if(use_src) ||
+          nir_src_use_instr(use_src)->type != nir_instr_type_alu) {
+         nir_src_rewrite(use_src, repl);
+         progress = true;
+         continue;
+      }
+
+      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use_src));
+      unsigned src_idx = alu_src_index(alu, use_src);
+      if (!(nir_alu_instr_src_read_mask(alu, src_idx) & 0x1))
+         continue;
+
+      if (alu->op != nir_op_mov || alu->def.num_components != 1 ||
+          alu->src[0].swizzle[0] != 0) {
+         nir_src_rewrite(use_src, repl);
+         progress = true;
+         continue;
+      }
+
+      bool has_direct = false;
+      bool has_non_direct = false;
+      nir_foreach_use_including_if(mov_use, &alu->def) {
+         if (is_ssbo_resource_buf_use(mov_use))
+            has_direct = true;
+         else
+            has_non_direct = true;
+      }
+
+      if (!has_direct) {
+         nir_src_rewrite(use_src, repl);
+         progress = true;
+         continue;
+      }
+
+      has_direct_handle_use = true;
+      if (!has_non_direct)
+         continue;
+
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *repl_x = nir_channel(b, repl, 0);
+      nir_foreach_use_including_if_safe(mov_use, &alu->def) {
+         if (!is_ssbo_resource_buf_use(mov_use))
+            nir_src_rewrite(mov_use, repl_x);
+      }
+      progress = true;
+   }
+
+   if (!has_direct_handle_use) {
+      nir_foreach_use_including_if_safe(use_src, desc) {
+         nir_src_rewrite(use_src, repl);
+         progress = true;
+      }
+   }
+
+   return progress;
 }

@@ -248,7 +248,7 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
 {
    /* We use ac_compiler_info for shader cache keys, so make sure there is no padding. */
    STATIC_ASSERT(sizeof(enum amd_gfx_level) == 4);
-   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 60);
+   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 56);
 
    struct ac_compiler_info *out = &info->compiler_info;
 
@@ -318,14 +318,6 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
    out->max_vgpr_alloc = 256;
 
    out->num_simd_per_compute_unit = info->gfx_level >= GFX10 ? 2 : 4;
-
-   /* LDS is 64KB per CU (4 SIMDs on GFX6-9, which is 16KB per SIMD).
-    *
-    * GFX10+: LDS is 128KB in WGP mode, but a workgroup can only use up to 64KB.
-    * GFX7+:  Workgroups can use up to 64KB.
-    * GFX6:   There is 64KB LDS per CU, but a workgroup can only use up to 32KB.
-    */
-   out->lds_size_per_workgroup = info->gfx_level >= GFX7 ? 64 * 1024 : 32 * 1024;
 
    out->hs_offchip_workgroup_dw_size = info->hs_offchip_workgroup_dw_size;
 
@@ -414,6 +406,8 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
 
    out->has_vrs_frag_pos_z_bug =
       info->family == CHIP_NAVI21 || info->family == CHIP_NAVI22 || info->family == CHIP_VANGOGH;
+   out->has_vrs_ds_export_bug =
+      info->family == CHIP_NAVI21 || info->family == CHIP_NAVI22 || info->family == CHIP_VANGOGH;
 
    /* Some GFX10 chips can hang when NGG exports zero vertices and primitives.
     * The workaround is to always export a single degenerate triangle.
@@ -453,6 +447,7 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
    if (compat_mode && info->family == CHIP_REMBRANDT) {
       out->has_ngg_passthru_no_msg = false;
       out->has_vrs_frag_pos_z_bug = true;
+      out->has_vrs_ds_export_bug = true;
    }
 
    out->has_desc_resource_level = (info->gfx_level >= GFX10 && info->gfx_level < GFX11) ||
@@ -570,6 +565,7 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
    info->high_va_offset = device_info->high_va_offset;
    info->high_va_max = device_info->high_va_max;
    info->virtual_address_max = device_info->virtual_address_max;
+   info->sparse_va_size = info->virtual_address_max;
    info->virtual_address_alignment = device_info->virtual_address_alignment;
    /* Set which chips have dedicated VRAM. */
    info->has_dedicated_vram = !(device_info->ids_flags & AMDGPU_IDS_FLAGS_FUSION);
@@ -1343,7 +1339,7 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
 
          for (unsigned se = 0; se < info->max_se; se++) {
             if (!(BITFIELD_BIT(se) & enabled_se_mask))
-               info->enabled_rb_mask &= ~(BITFIELD_MASK(num_rb_per_se) << (se * num_rb_per_se));
+               info->enabled_rb_mask &= ~BITFIELD64_RANGE(se * num_rb_per_se, num_rb_per_se);
          }
       }
    } else {
@@ -1766,8 +1762,6 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
    }
 
    if (info->gfx_level >= GFX11) {
-      unsigned num_prim_exports = 0, num_pos_exports = 0;
-
       if (info->gfx_level >= GFX12) {
          /* Navi48 results:
           *
@@ -1784,8 +1778,6 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
           * - 1900 is the best for >=6 varyings.
           */
          info->attribute_ring_size_per_se = 1400 * 1024;
-         num_prim_exports = 16368; /* also includes gs_alloc_req */
-         num_pos_exports = 16384;
       } else if (info->l3_cache_size_mb) {
          info->attribute_ring_size_per_se = 1400 * 1024;
       } else {
@@ -1801,9 +1793,24 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
       info->attribute_ring_size_per_se = align(info->attribute_ring_size_per_se, 64 * 1024);
       assert(info->attribute_ring_size_per_se * info->max_se <= 16 * 1024 * 1024);
 
+      unsigned num_prim_exports = 0, num_pos_exports = 0;
+
+      if (info->gfx_level >= GFX13) {
+         num_prim_exports = 2047; /* also includes gs_alloc_req */
+         num_pos_exports = 16383;
+         info->pos_prim_ring_unit_size = 256;
+      } else if (info->gfx_level >= GFX12) {
+         num_prim_exports = 2046; /* also includes gs_alloc_req */
+         num_pos_exports = 8192;
+         assert(num_pos_exports % 2 == 0); /* must be even for 64B alignment on GFX12 */
+         assert(num_prim_exports % 2 == 0); /* must be even for 64B alignment on GFX12 */
+         info->pos_prim_ring_unit_size = 32;
+      }
+
       /* Compute the pos and prim ring sizes and offsets. */
-      info->pos_ring_size_per_se = align(num_pos_exports * 16, 32);
-      info->prim_ring_size_per_se = align(num_prim_exports * 4, 32);
+      info->pos_ring_size_per_se = num_pos_exports * info->pos_prim_ring_unit_size;
+      info->prim_ring_size_per_se = num_prim_exports * info->pos_prim_ring_unit_size;
+
       assert(info->gfx_level >= GFX12 ||
              (!info->pos_ring_size_per_se && !info->prim_ring_size_per_se));
 
@@ -1875,6 +1882,14 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
          fprintf(stderr, "amdgpu: amdgpu_query_sw_info(amdgpu_sw_info_address_prt_wa_control_bit) failed.\n");
          return false;
       }
+
+      if (info->address_prt_wa_control_bit == UINT32_MAX) {
+         fprintf(stderr, "amdgpu: failed to get a valid PRT control bit.\n");
+         return false;
+      }
+
+      /* Half of the address space is reserved for the workaround. */
+      info->sparse_va_size -= 1ull << info->address_prt_wa_control_bit;
    }
 
    const char *ib_filename = debug_get_option("AMD_PARSE_IB", NULL);
@@ -2094,6 +2109,7 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
    fprintf(f, "    high_va_offset = %" PRIx64 "\n", info->high_va_offset);
    fprintf(f, "    high_va_max = %" PRIx64 "\n", info->high_va_max);
    fprintf(f, "    virtual_address_max = %" PRIx64 "\n", info->virtual_address_max);
+   fprintf(f, "    sparse_va_size = %" PRIx64 "\n", info->sparse_va_size);
    fprintf(f, "    virtual_address_alignment = %" PRIx64 "\n", info->virtual_address_alignment);
    fprintf(f, "    max_tcc_blocks = %i\n", info->max_tcc_blocks);
    fprintf(f, "    tcc_cache_line_size = %u\n", info->tcc_cache_line_size);
@@ -2216,7 +2232,8 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
    fprintf(f, "    max_vgpr_alloc = %i\n", info->compiler_info.max_vgpr_alloc);
    fprintf(f, "    wave64_vgpr_alloc_granularity = %i\n",
            info->compiler_info.wave64_vgpr_alloc_granularity);
-   fprintf(f, "    lds_size_per_workgroup = %u\n", info->compiler_info.lds_size_per_workgroup);
+   fprintf(f, "    max_lds_size_per_workgroup = %u\n",
+           ac_get_max_lds_size_per_wg(info->gfx_level, MESA_SHADER_COMPUTE, true));
    fprintf(f, "    has_lds_bank_count_16 = %i\n", info->compiler_info.has_lds_bank_count_16);
    fprintf(f, "    has_sram_ecc_enabled = %i\n", info->compiler_info.has_sram_ecc_enabled);
    fprintf(f, "    has_point_sample_accel = %i\n", info->compiler_info.has_point_sample_accel);
@@ -2246,6 +2263,7 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
    fprintf(f, "    has_primid_instancing_bug = %i\n", info->compiler_info.has_primid_instancing_bug);
    fprintf(f, "    has_cs_regalloc_hang_bug = %i\n", info->compiler_info.has_cs_regalloc_hang_bug);
    fprintf(f, "    has_smem_with_null_prt_bug = %i\n", info->compiler_info.has_smem_with_null_prt_bug);
+   fprintf(f, "    has_vrs_ds_export_bug = %i\n", info->compiler_info.has_vrs_ds_export_bug);
 
    fprintf(f, "Ring info:\n");
    if (info->gfx_level >= GFX11) {
@@ -2544,7 +2562,7 @@ void ac_get_harvested_configs(const struct radeon_info *info, unsigned raster_co
 
 unsigned
 ac_get_compute_resource_limits(const struct radeon_info *info, unsigned waves_per_workgroup,
-                               unsigned max_waves_per_sh, unsigned workgroups_per_cu)
+                               unsigned max_waves_per_sh)
 {
    unsigned compute_resource_limits = S_00B854_SIMD_DEST_CNTL(waves_per_workgroup % 4 == 0);
 
@@ -2567,9 +2585,7 @@ ac_get_compute_resource_limits(const struct radeon_info *info, unsigned waves_pe
       if (info->max_good_cu_per_se % 4 && waves_per_workgroup == 1)
          compute_resource_limits |= S_00B854_FORCE_SIMD_DIST(1);
 
-      assert(workgroups_per_cu >= 1 && workgroups_per_cu <= 8);
-      compute_resource_limits |=
-         S_00B854_WAVES_PER_SH(max_waves_per_sh) | S_00B854_CU_GROUP_COUNT(workgroups_per_cu - 1);
+      compute_resource_limits |= S_00B854_WAVES_PER_SH(max_waves_per_sh);
    } else {
       /* GFX6 */
       if (max_waves_per_sh) {

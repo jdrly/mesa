@@ -839,6 +839,10 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *
       case nir_op_fcos:
       case nir_op_fsin_normalized_2_pi:
       case nir_op_fcos_normalized_2_pi:
+      case nir_op_fsin_pi_etna:
+      case nir_op_fcos_pi_etna:
+      case nir_op_fsin_half_pi_etna:
+      case nir_op_fcos_half_pi_etna:
       case nir_op_ftanh:
       case nir_op_f2f16:
       case nir_op_f2f16_rtz:
@@ -1248,7 +1252,11 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *
    case nir_op_fsin:
    case nir_op_fcos:
    case nir_op_fsin_normalized_2_pi:
-   case nir_op_fcos_normalized_2_pi: {
+   case nir_op_fcos_normalized_2_pi:
+   case nir_op_fsin_pi_etna:
+   case nir_op_fcos_pi_etna:
+   case nir_op_fsin_half_pi_etna:
+   case nir_op_fcos_half_pi_etna: {
       /* [-1, +1], and sin/cos(Inf) is NaN */
       r = FP_CLASS_NEG_ONE | FP_CLASS_LT_ZERO_GT_NEG_ONE | FP_CLASS_ANY_ZERO |
           FP_CLASS_GT_ZERO_LT_POS_ONE | FP_CLASS_POS_ONE | FP_CLASS_NON_INTEGRAL;
@@ -1830,6 +1838,19 @@ get_intrinsic_uub(struct analysis_state *state, struct scalar_query q, uint32_t 
          *result = src[0];
       }
       break;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_rotate_pan:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[2].ssa, q.scalar.comp));
+         return;
+      } else {
+         *result = MAX2(src[0], src[2]);
+      }
+      break;
    case nir_intrinsic_write_invocation_amd:
       if (!q.head.pushed_queries) {
          push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
@@ -2072,10 +2093,19 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
    case nir_op_ishr: {
       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
       uint32_t mask = q.scalar.def->bit_size - 1u;
-      if (src[0] <= bitmask(mask) && nir_scalar_is_const(src1_scalar))
-         *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
-      else
-         *result = src[0];
+      if (src[0] <= bitmask(mask)) {
+         /* Non-negative sources behave the same as ushr. */
+         if (nir_scalar_is_const(src1_scalar))
+            *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
+         else
+            *result = src[0];
+      } else {
+         /* Sign extension can increase the unsigned value
+          * (0xfc000000 >> 26 = 0xffffffff)
+          */
+         unsigned shift = MIN2(src[1],  mask);
+         *result = (uint32_t)(util_sign_extend(src[0], q.scalar.def->bit_size) >> shift) & max;
+      }
       break;
    }
    case nir_op_iadd:
@@ -2600,6 +2630,17 @@ ssa_def_bits_used(const nir_def *def, unsigned comp, int recur)
             }
             break;
 
+         case nir_intrinsic_clper_pan:
+         case nir_intrinsic_clper_xor_pan:
+         case nir_intrinsic_clper_shift_pan:
+         case nir_intrinsic_clper_accum_pan:
+         case nir_intrinsic_clper_rotate_pan:
+            if (src_idx == 1)
+               bits_used |= (nir_intrinsic_cluster_size(use_intrin) * 2) - 1;
+            else
+               bits_used |= ssa_def_bits_used(&use_intrin->def, comp, recur);
+            break;
+
          case nir_intrinsic_reduce:
          case nir_intrinsic_inclusive_scan:
          case nir_intrinsic_exclusive_scan:
@@ -2663,6 +2704,18 @@ get_intrinsic_num_lsb(struct analysis_state *state, struct scalar_query q, uint3
          push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
       } else {
          *result = src[0];
+      }
+      break;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_rotate_pan:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[2].ssa, q.scalar.comp));
+      } else {
+         *result = MIN2(src[0], src[2]);
       }
       break;
    case nir_intrinsic_load_param:

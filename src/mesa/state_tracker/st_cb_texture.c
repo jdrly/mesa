@@ -1876,7 +1876,6 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
 {
    struct st_context *st = st_context(ctx);
    struct gl_texture_image *stImage = texImage;
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct pipe_resource *texture = stImage->pt;
    struct pipe_screen *screen = st->screen;
    struct st_pbo_addresses addr;
@@ -1968,8 +1967,7 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
       return false;
 
    /* Set up the surface */
-   unsigned level = stObj->pt != stImage->pt
-      ? 0 : texImage->TexObject->Attrib.MinLevel + texImage->Level;
+   unsigned level = st_texture_image_resource_level(stImage);
    unsigned max_layer = util_max_layer(texture, level);
 
    zoffset += texImage->Face + texImage->TexObject->Attrib.MinLayer;
@@ -2181,7 +2179,6 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
                const struct gl_pixelstore_attrib *unpack)
 {
    struct st_context *st = st_context(ctx);
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct pipe_context *pipe = st->pipe;
    struct pipe_screen *screen = st->screen;
    struct pipe_resource *dst = texImage->pt;
@@ -2195,15 +2192,12 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    unsigned bind;
    GLubyte *map;
    unsigned dstz = texImage->Face + texImage->TexObject->Attrib.MinLayer;
-   unsigned dst_level = 0;
+   unsigned dst_level = st_texture_image_resource_level(texImage);
    bool is_ms;
    bool throttled = false;
 
    st_flush_bitmap_cache(st);
    st_invalidate_readpix_cache(st);
-
-   if (stObj->pt == texImage->pt)
-      dst_level = texImage->TexObject->Attrib.MinLevel + texImage->Level;
 
    assert(!_mesa_is_format_etc2(texImage->TexFormat) &&
           !_mesa_is_format_astc_2d(texImage->TexFormat) &&
@@ -2514,7 +2508,6 @@ st_CompressedTexSubImage(struct gl_context *ctx, GLuint dims,
 {
    struct st_context *st = st_context(ctx);
    struct gl_texture_image *stImage = texImage;
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct pipe_resource *buf;
    struct pipe_resource *texture = stImage->pt;
    struct pipe_screen *screen = st->screen;
@@ -2604,8 +2597,7 @@ st_CompressedTexSubImage(struct gl_context *ctx, GLuint dims,
    addr.image_height = store.TotalRowsPerSlice;
 
    /* Set up the surface. */
-   level = stObj->pt != stImage->pt
-      ? 0 : texImage->TexObject->Attrib.MinLevel + texImage->Level;
+   level = st_texture_image_resource_level(stImage);
    max_layer = util_max_layer(texture, level);
    layer = z + texImage->Face + texImage->TexObject->Attrib.MinLayer;
 
@@ -3074,7 +3066,6 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
                    GLint srcX, GLint srcY, GLsizei width, GLsizei height)
 {
    struct gl_texture_image *stImage = texImage;
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct st_context *st = st_context(ctx);
    struct pipe_context *pipe = st->pipe;
    struct pipe_screen *screen = st->screen;
@@ -3151,8 +3142,7 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
    blit.src.box.depth = 1;
    blit.dst.resource = stImage->pt;
    blit.dst.format = dst_format;
-   blit.dst.level = stObj->pt != stImage->pt
-      ? 0 : texImage->Level + texImage->TexObject->Attrib.MinLevel;
+   blit.dst.level = st_texture_image_resource_level(stImage);
    blit.dst.box.x = destX;
    blit.dst.box.y = destY;
    blit.dst.box.z = stImage->Face + slice +
@@ -3197,11 +3187,7 @@ copy_image_data_to_texture(struct st_context *st,
    if (stImage->pt) {
       /* Copy potentially with the blitter:
        */
-      GLuint src_level;
-      if (stImage->pt->last_level == 0)
-         src_level = 0;
-      else
-         src_level = stImage->Level;
+      GLuint src_level = st_texture_image_resource_level(stImage);
 
       assert(src_level <= stImage->pt->last_level);
       assert(u_minify(stImage->pt->width0, src_level) == stImage->Width);
@@ -3298,8 +3284,15 @@ st_finalize_texture(struct gl_context *ctx,
 
       /* If we previously allocated a pipe texture and its sizes are
        * compatible, use them.
+       *
+       * The pipe texture must already have a level at the base level's
+       * index. A 1x1 base level image that got storage of its own sits at
+       * level 0 of a one-level pipe texture, and shrinking 1x1 still gives
+       * 1x1, so the size check would pass and we'd create a 1x1 texture
+       * with two levels, which isn't possible.
        */
       if (tObj->pt &&
+          tObj->pt->last_level >= firstImage->Level &&
           u_minify(tObj->pt->width0, firstImage->Level) == width &&
           u_minify(tObj->pt->height0, firstImage->Level) == height &&
           u_minify(tObj->pt->depth0, firstImage->Level) == depth) {
@@ -3714,6 +3707,15 @@ st_TestProxyTexImage(struct gl_context *ctx, GLenum target,
          /* assume a full set of mipmaps */
          pt.last_level = util_logbase2(MAX4(width, height, depth, 0));
       }
+
+      /* The size isn't validated yet at this point (teximage.c calls this
+       * even when _mesa_legal_texture_dimensions() fails), so last_level can
+       * be larger than the number of levels the driver supports.  Drivers
+       * size their per-level arrays for that limit, so report that it
+       * doesn't fit instead of passing it on.
+       */
+      if (pt.last_level >= _mesa_max_texture_levels(ctx, target))
+         return GL_FALSE;
 
       return st->screen->can_create_resource(st->screen, &pt);
    }

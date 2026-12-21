@@ -1400,11 +1400,13 @@ nir_lower_ms_txf_to_fragment_fetch(nir_builder *b, nir_tex_instr *tex,
    fmask_fetch->input_attachment_index = tex->input_attachment_index;
    fmask_fetch->texture_index = tex->texture_index;
    fmask_fetch->texture_array_size = tex->texture_array_size;
+   fmask_fetch->backend_flags = tex->backend_flags;
    nir_def_init(&fmask_fetch->instr, &fmask_fetch->def, 1, 32);
 
    fmask_fetch->num_srcs = 0;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
-      if (tex->src[i].src_type == nir_tex_src_ms_index)
+      if (tex->src[i].src_type == nir_tex_src_lod ||
+          tex->src[i].src_type == nir_tex_src_ms_index)
          continue;
       nir_tex_src *src = &fmask_fetch->src[fmask_fetch->num_srcs++];
       src->src = nir_src_for_ssa(tex->src[i].src.ssa);

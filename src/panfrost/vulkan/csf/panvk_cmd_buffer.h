@@ -570,7 +570,6 @@ struct panvk_cmd_buffer {
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
-   struct list_head push_sets;
 
    struct {
       struct u_trace uts[PANVK_SUBQUEUE_COUNT];
@@ -892,8 +891,8 @@ panvk_per_arch(calculate_task_axis_and_increment)(
    /* Pick the task_axis and task_increment to maximize thread
     * utilization. */
    const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
-   const unsigned max_thread_cnt =
-      pan_compute_max_thread_count(props, shader->info.work_reg_count);
+   const unsigned threads_per_core =
+      pan_compute_max_threads_per_core(props, shader->info.work_reg_count);
    const unsigned threads_per_wg = shader->cs.local_size.x *
                                    shader->cs.local_size.y *
                                    shader->cs.local_size.z;
@@ -916,7 +915,7 @@ panvk_per_arch(calculate_task_axis_and_increment)(
     * smaller threads_per_task such that cores can be more fairly shared among
     * the clients.
     */
-   threads_per_task = DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
+   threads_per_task = DIV_ROUND_UP(threads_per_core, props->max_tasks_per_core);
 
    wgs_per_task = threads_per_task / threads_per_wg;
    wgs_per_task = CLAMP(wgs_per_task, 1, wgs_per_core);
