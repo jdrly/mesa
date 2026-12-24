@@ -46,14 +46,19 @@ what it accepts. This fork contributes nothing, so they don't stop work here. Wh
 against the engine's file and publishes it. Its header says what each step proves. macOS runner
 minutes are what GitHub limits, and it has disabled my forks' workflows before. So: one run at a
 time, one push per pull request after review, and never a push to find out whether something
-builds. Locally you can run `actionlint`, `zsh -n` on the scripts, and
+builds. Locally you can run `actionlint`, `zsh -n` on the scripts,
+`python3 -I .github/gw2/cache.py selftest`, and
 `python3 -I .github/gw2/compare.py selftest <the engine's dylib> <the engine's ICD manifest>` (Mach9's
 release tarball, `lib/external/libvulkan_kosmickrisp.dylib` and
 `share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json`).
 
+Pull request runs may use build caches; a push to `gw2-on-mac` builds everything it publishes from
+scratch. Read ADR 0002 before you change what the workflow caches, restores or skips. Anything new
+that changes what a build gives belongs in `mesa.zsh identity`, which names the caches.
+
 ## Where my code goes
 
-`.github/gw2/` (build script, compare), `tests/gw2/` (native tests), `docs/gw2/` (ADRs, one per
+`.github/gw2/` (build script, compare, caches), `tests/gw2/` (native tests), `docs/gw2/` (ADRs, one per
 decision, `docs/gw2/adr/NNNN-<slug>.md`) and the workflow. A change to Mesa's own code is as
 small as the fix allows and its comment names the issue.
 
