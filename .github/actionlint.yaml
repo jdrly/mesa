@@ -3,3 +3,8 @@
 self-hosted-runner:
   labels:
     - xcode-27
+# queue: max is GitHub's too: it lets every waiting build keep its place in line
+paths:
+  .github/workflows/gw2.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

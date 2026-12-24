@@ -2,6 +2,10 @@
 # $MACH9_VERSION's engine, built on GitHub's runner the way Mach9's CI built the engine's, and
 # checked against the engine's file. Nothing here runs on my Mac.
 #
+# scope: whether a pull request changes anything the macOS build reads. One that only changes
+#   documents (*.md and docs/, without docs/license.rst, which ships beside the driver) skips the
+#   build and Publish. Lint always runs. A push always builds. A list of files I can't read whole
+#   means build.
 # build: Mach9's bin/build-mesa.sh in two stages (.github/gw2/mesa.zsh), in the engine's paths,
 #   on $RUNNER with Xcode $XCODE_VERSION and macOS 27.0. Stage 1 builds the host tools (mesa_clc,
 #   vtn_bindgen2, kk_clc) against Homebrew's LLVM from $BASE_COMMIT, the commit the engine's
@@ -29,11 +33,21 @@
 #   Artifact kosmickrisp-arm64-<commit>: libvulkan_kosmickrisp.dylib (install name
 #   @loader_path/libvulkan_kosmickrisp.dylib, signed ad hoc as Mach9's bundle signs it), its ICD
 #   manifest with the engine's library_path, Mesa's licence (LICENSE.rst) and VERSION, kept 7 days.
-# A push whose tree a green pull request run tested, on a head that contains the push's parent,
-#   builds this commit, gates and publishes it, without the base build, the object compare and
-#   the native test, which that run did. Any other push runs everything.
-# lint: actionlint (.github/actionlint.yaml names the xcode-27 label), the Python script compiles,
-#   zsh -n on the build script, and compare.py's self-test on the engine's file.
+# caches (ADR 0002, jdrly/gw2-on-mac#568): the stage 1 tools (kk-tools-<id>-<run>) and the record
+#   and the bridge library of the $BASE_COMMIT build (kk-base-<id>-<run>). <id> is the sha256 of
+#   what `mesa.zsh identity` writes: macOS, Xcode, its SDK and clang, Python, the Homebrew
+#   formulae, $BASE_COMMIT, the sources around the tools' inputs, this workflow and its scripts.
+#   - A push to gw2-on-mac restores neither. It builds both again, runs every check, and saves
+#     them for the pull requests, so nothing it publishes ever came out of a build cache.
+#   - Both are saved at the end of the job, after every compare and test has passed.
+#   - A pull request restores the newest entry of its own or of gw2-on-mac. cache.py check holds
+#     it to the identity and its manifest, and the tools have to make the same of KosmicKrisp's
+#     shaders as when they were saved. Anything else is a miss: it builds them, and saves them
+#     for its own later runs, where GitHub lets no push and no other pull request see them.
+#   This commit's objects are compiled in every run, and every compare and test runs in every run.
+# lint: actionlint (.github/actionlint.yaml names what it doesn't know yet), the Python scripts
+#   compile, zsh -n on the build script, cache.py's self-test, and compare.py's self-test on the
+#   engine's file.
 # publish: after the others are green, packs kosmickrisp-arm64-<commit>.tar.xz and prints its
 #   sha256. For a push to gw2-on-mac it adds it to the pre-release arm64-builds, the one release
 #   this workflow makes, never marked latest, and keeps the 30 newest.
@@ -48,8 +62,10 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Each push to gw2-on-mac is a group of its
+# own, so none is cancelled, running or waiting.
 concurrency:
-  group: gw2-${{ github.event.pull_request.number || github.ref }}
+  group: gw2-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -76,20 +92,60 @@ defaults:
     shell: bash
 
 jobs:
+  scope:
+    name: Scope
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      build: ${{ steps.files.outputs.build }}
+    steps:
+      - name: Does this run need the macOS build
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          build=1 why="a push always builds"
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            # a renamed file counts under both names; GitHub lists 3000 files at most, so I hold
+            # the list to its own count
+            want=$(gh api "repos/$GH_REPO/pulls/$PR" -q .changed_files) || want=""
+            files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files?per_page=100" \
+              -q '.[] | "\(.filename)\t\(.previous_filename // .filename)"') || files=""
+            if [[ -z $files || $(wc -l <<<"$files") -ne $want ]]; then
+              why="I couldn't read the whole list of changed files"
+            else
+              build=0 why="only documents change"
+              while IFS= read -r f; do
+                case $f in
+                  docs/license.rst) ;;
+                  docs/* | *.md) continue ;;
+                esac
+                build=1 why="$f changes"
+                break
+              done < <(tr '\t' '\n' <<<"$files")
+            fi
+          fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+          echo "macOS build: $build ($why)" | tee -a "$GITHUB_STEP_SUMMARY"
+
   build:
     name: Build my KosmicKrisp for the arm64 engine
+    needs: scope
+    # (a Scope job that failed builds)
+    if: ${{ !cancelled() && needs.scope.outputs.build != '0' }}
     runs-on: *runner
     timeout-minutes: 60
     permissions:
       contents: read
-      # to find the pull request whose run tested a pushed tree
-      actions: read
-      pull-requests: read
-    # One macOS build at a time in this repository, whatever the pull request or branch: a second
-    # one waits, and nothing in progress is cancelled by it.
+    # One macOS build at a time in this repository, whatever the pull request or branch: the
+    # others wait in line. Without queue: max only one could wait, and a newer one would cancel
+    # it, a push to gw2-on-mac too.
     concurrency:
       group: gw2-macos-build
-      cancel-in-progress: false
+      queue: max
     env:
       SRC: /Users/runner/work/mach9/mach9/src-mesa
       BUILD: /Users/runner/work/mach9/mach9/build/mesa
@@ -97,6 +153,10 @@ jobs:
       ENGINE: ${{ github.workspace }}/toolchains/engine
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
+      IDENTITY: ${{ github.workspace }}/identity.txt
+      TOOLS_CACHE: ${{ github.workspace }}/cache/tools
+      # the record and the bridge library of the $BASE_COMMIT build, cached or not
+      BASE: ${{ github.workspace }}/cache/base
     steps:
       # first, so a missing Xcode stops the job within a minute
       - name: Select Xcode
@@ -116,38 +176,6 @@ jobs:
           sudo xcode-select -s "$app"
           echo "runner $RUNNER, Xcode $XCODE_VERSION (the engine's: $ENGINE_RUNNER, Xcode $ENGINE_XCODE_VERSION): the structural gate" |
             tee -a "$GITHUB_STEP_SUMMARY"
-      # A push skips the base build, the object compare and the native test when a green pull
-      # request run tested the same tree, and the pushed commit's parent (gw2-on-mac before the
-      # push) is an ancestor of that run's head, so every gw2-on-mac the run could have merged was
-      # in it. A lookup that fails counts as "not tested". A pull request runs everything.
-      - name: Which tests this run owes
-        id: tested
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          green=0
-          if [[ $GITHUB_EVENT_NAME == push ]]; then
-            tree=$(gh api "repos/$GH_REPO/commits/$COMMIT" -q .commit.tree.sha) || tree=""
-            parent=$(gh api "repos/$GH_REPO/commits/$COMMIT" -q '.parents[0].sha // empty') || parent=""
-            while read -r pr head; do
-              [[ -n $pr && -n $tree && -n $parent ]] || continue
-              [[ $(gh api "repos/$GH_REPO/commits/$head" -q .commit.tree.sha) == "$tree" ]] || continue
-              [[ $(gh api "repos/$GH_REPO/compare/$parent...$head" -q .status) == ahead ]] || continue
-              run=$(gh api "repos/$GH_REPO/actions/workflows/gw2.yml/runs?event=pull_request&status=success&head_sha=$head" \
-                -q '.workflow_runs[0].html_url // empty') || run=""
-              if [[ -n $run ]]; then
-                green=1
-                echo "pull request #$pr's green run tested this tree: $run" | tee -a "$GITHUB_STEP_SUMMARY"
-                break
-              fi
-            done < <(gh api "repos/$GH_REPO/commits/$COMMIT/pulls" -q '.[] | select(.merged_at != null) | "\(.number) \(.head.sha)"')
-            if (( !green )); then
-              echo "::warning::no green pull request run tested the tree of $COMMIT, so this push runs every test" |
-                tee -a "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-          echo "green=$green" >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -158,7 +186,7 @@ jobs:
           persist-credentials: false
       - name: The scripts are this workflow's
         run: |
-          [[ $(git -C gw2-ci rev-parse HEAD) == "$GITHUB_SHA" && -f $GW2/mesa.zsh && -f $GW2/compare.py && -f $TESTS/native/sparse_linear.m ]] ||
+          [[ $(git -C gw2-ci rev-parse HEAD) == "$GITHUB_SHA" && -f $GW2/mesa.zsh && -f $GW2/compare.py && -f $GW2/cache.py && -f $TESTS/native/sparse_linear.m ]] ||
             { echo "::error::the scripts of $GITHUB_SHA, the commit this workflow file is from, aren't there"; exit 1; }
           zsh -n "$GW2/mesa.zsh"
           echo "scripts from $GITHUB_SHA, source from $COMMIT"
@@ -176,6 +204,7 @@ jobs:
           cat "$RUNNER_TEMP/changed.txt"
           mkdir -p "${SRC%/*}"
           mv src "$SRC"
+          git -C "$SRC" checkout -q --detach "$BASE_COMMIT"
 
       - name: Restore Mach9
         id: mach9
@@ -204,57 +233,123 @@ jobs:
             wine/wine.app/Contents/SharedSupport/wine/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
           find "$ENGINE" -type f -exec shasum -a 256 {} +
 
-      # Mach9's pins/brew-formulae, as far as build-mesa.sh uses them (MESA_FORMULAE, bison), and ninja
-      - name: Install Homebrew's LLVM, SPIR-V tools, bison and ninja
+      # The exact toolchain and sources, before anything is installed
+      - name: What the caches are named by
+        id: identity
         run: |
-          brew install llvm spirv-llvm-translator spirv-tools bison ninja pkgconf
+          "$GW2/mesa.zsh" identity "$IDENTITY"
+          id=$(shasum -a 256 "$IDENTITY" | cut -d' ' -f1)
+          echo "id=$id" >>"$GITHUB_OUTPUT"
           {
             echo "### Toolchain"
             echo '```'
-            echo "Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p)"
-            echo "Homebrew: LLVM $(/opt/homebrew/opt/llvm/bin/llvm-config --version), $(brew list --versions spirv-llvm-translator spirv-tools bison ninja | paste -sd ' ' -)"
-            echo "python3 $(python3 -c 'import platform; print(platform.python_version())'), $MESA_PYTHON_REQUIREMENTS, macOS $MACOSX_DEPLOYMENT_TARGET"
+            cat "$IDENTITY"
             echo '```'
+            echo "caches: \`$id\`"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Pull requests only. The run's number at the end makes every save an entry of its own, and
+      # the key without it finds the newest.
+      - name: Restore the stage 1 tools
+        id: tools-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: kk-tools-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: kk-tools-${{ steps.identity.outputs.id }}-
+          path: ${{ env.TOOLS_CACHE }}
+      - name: Restore the engine's commit's build
+        id: base-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: kk-base-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: kk-base-${{ steps.identity.outputs.id }}-
+          path: ${{ env.BASE }}
 
-      - name: Stage 1, the host tools, from the engine's commit
+      # Mach9's pins/brew-formulae, as far as build-mesa.sh uses them (MESA_FORMULAE, bison), and
+      # ninja. LLVM and the SPIR-V tools are for stage 1 only, and the cached tools bring the few
+      # files they load, so Homebrew runs before those are put back and never sees them.
+      - name: Install Homebrew's bison and ninja
         run: |
-          git -C "$SRC" checkout -q --detach "$BASE_COMMIT"
+          brew install bison ninja
+          "$GW2/mesa.zsh" check-brew "$IDENTITY" bison ninja
+      - name: Use the cached stage 1 tools
+        id: tools
+        if: steps.tools-cache.outputs.cache-matched-key != ''
+        env:
+          KEY: ${{ steps.tools-cache.outputs.cache-matched-key }}
+        run: |
+          if "$GW2/mesa.zsh" unpack-tools "$TOOLS_CACHE" "$IDENTITY"; then
+            echo "hit=1" >>"$GITHUB_OUTPUT"
+            echo "stage 1 tools: from the cache, $KEY" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::the cached stage 1 tools ($KEY) can't be used, so I build them" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Install Homebrew's LLVM and SPIR-V tools
+        if: steps.tools.outputs.hit != '1'
+        run: |
+          brew install llvm spirv-llvm-translator spirv-tools pkgconf
+          "$GW2/mesa.zsh" check-brew "$IDENTITY" llvm spirv-llvm-translator spirv-tools pkgconf
+      - name: Stage 1, the host tools, from the engine's commit
+        if: steps.tools.outputs.hit != '1'
+        run: |
           "$GW2/mesa.zsh" tools
+          echo "stage 1 tools: built in this run" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: This commit changes no input of the stage 1 tools
+        run: |
           "$GW2/mesa.zsh" tool-inputs "$RUNNER_TEMP/changed.txt"
+      # A cache only saves time: when these can't be packed, the run goes on without. They are saved
+      # at the end.
+      - name: Pack the stage 1 tools
+        id: pack
+        if: steps.tools.outputs.hit != '1'
+        continue-on-error: true
+        run: |
+          "$GW2/mesa.zsh" pack-tools "$TOOLS_CACHE" "$IDENTITY"
       - name: Configure stage 2
         run: |
           "$GW2/mesa.zsh" setup
 
-      - name: Build the engine's commit
+      - name: Use the cached build of the engine's commit
         id: base
-        if: steps.tested.outputs.green != '1'
+        if: steps.base-cache.outputs.cache-matched-key != ''
+        env:
+          KEY: ${{ steps.base-cache.outputs.cache-matched-key }}
+        run: |
+          if python3 -I "$GW2/cache.py" check "$BASE" "$IDENTITY"; then
+            echo "hit=1" >>"$GITHUB_OUTPUT"
+            echo "the engine's commit: its record and bridge from the cache, $KEY" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            rm -rf "$BASE"
+            echo "::warning::the cached build of the engine's commit ($KEY) can't be used, so I build it" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build the engine's commit
+        id: base-build
+        if: steps.base.outputs.hit != '1'
         run: |
           "$GW2/mesa.zsh" build "$BASE_COMMIT"
-          "$GW2/mesa.zsh" record "$RUNNER_TEMP/base-record"
+          "$GW2/mesa.zsh" baseline "$BASE" "$IDENTITY"
+          echo "the engine's commit: built in this run" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The native test fails on the engine's commit
-        if: steps.tested.outputs.green != '1'
         run: |
           {
             echo "### The native test on the engine's commit"
             echo '```'
-            "$GW2/mesa.zsh" test "$RUNNER_TEMP/native-base" base
+            "$GW2/mesa.zsh" test "$RUNNER_TEMP/native-base" "$BASE/libmtl_bridge.a"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build this commit, every object again
         id: head
-        if: steps.tested.outputs.green != '1'
         run: |
           git -C "$SRC" checkout -q --detach "$COMMIT"
           "$GW2/mesa.zsh" clean-objects
           "$GW2/mesa.zsh" build "$BASE_COMMIT"
           "$GW2/mesa.zsh" record "$RUNNER_TEMP/head-record"
       - name: Compare the objects
-        if: steps.tested.outputs.green != '1'
         run: |
           changed=()
           while IFS= read -r f; do changed+=("$f"); done <"$RUNNER_TEMP/changed.txt"
-          python3 -I "$GW2/compare.py" patched "$RUNNER_TEMP/base-record" "$RUNNER_TEMP/head-record" "${changed[@]}" \
+          python3 -I "$GW2/compare.py" patched "$BASE" "$RUNNER_TEMP/head-record" "${changed[@]}" \
             | tee "$RUNNER_TEMP/objects.md" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build this commit with its own version string
@@ -273,10 +368,11 @@ jobs:
           name: failed-${{ env.COMMIT }}
           path: |
             dist
-            ${{ runner.temp }}/*-record/record.json
+            identity.txt
+            cache/base/record.json
+            ${{ runner.temp }}/head-record/record.json
           retention-days: 7
       - name: The native test on this commit
-        if: steps.tested.outputs.green != '1'
         run: |
           {
             echo "### The native test on this commit"
@@ -284,6 +380,22 @@ jobs:
             "$GW2/mesa.zsh" test "$RUNNER_TEMP/native"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Only now that every compare and test has passed, so nothing a red run made is kept
+      - name: Save the stage 1 tools
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: kk-tools-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.TOOLS_CACHE }}
+      - name: Save the engine's commit's build
+        if: steps.base-build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: kk-base-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.BASE }}
 
       - name: VERSION
         run: |
@@ -330,8 +442,10 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh
       - name: Scripts
         run: |
-          python3 -I -m py_compile .github/gw2/compare.py
+          python3 -I -m py_compile .github/gw2/compare.py .github/gw2/cache.py
           zsh -n .github/gw2/mesa.zsh
+      - name: The caches' self-test
+        run: python3 -I .github/gw2/cache.py selftest
       # the engine's file only, from the release tarball, by its sha256
       - name: The gate's self-test
         run: |
